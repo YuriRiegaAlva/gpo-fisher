@@ -1,0 +1,7 @@
+[package]
+name = "gpo-core"
+version = "0.1.0"
+edition = "2021"
+description = "Núcleo puro sin dependencias externas para gpo-fisher (visión HSV, controlador PD, configuración INI y máquina de estados)."
+
+[dependencies]

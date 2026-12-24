@@ -1,0 +1,781 @@
+//! Máquina de estados completa para la sesión de pesca automática.
+//!
+//! **Propósito:** Coordinar las fases (`Idle`, `PreCast`, `Casting`, `WaitingBite`,
+//! `Reeling`, `AntiMacroRecovery`, `PostFishDelay`) reutilizando un único
+//! `FrameBuffer` y garantizando la liberación segura del botón izquierdo (`safe_release`).
+//!
+//! **Conexiones:**
+//! - Recibe implementaciones de `CaptureBackend`, `InputBackend` y `Clock` desde
+//!   `gpo-platform` (o mocks en tests unitarios).
+//! - Emite `SessionEvent` y expone `SessionStats` hacia `gpo-gui`.
+//!
+//! **Tipos principales expuestos:** `MacroPhase`, `SessionStats`, `SessionEvent`,
+//! `StepOutcome`, `MacroError`, `FishingSession`.
+
+use std::fmt;
+use std::time::Instant;
+
+use crate::config::Config;
+use crate::controller::{PdController, PdParams};
+use crate::frame::FrameBuffer;
+use crate::vision::{analyze_frame, FrameObservation};
+use crate::{
+    duration_from_secs_clamped, CaptureBackend, CaptureError, Clock, InputBackend, InputError, Key,
+    MouseButton,
+};
+
+/// Fases de la máquina de estados del macro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroPhase {
+    Idle,
+    PreCast,
+    Casting,
+    WaitingBite,
+    Reeling,
+    AntiMacroRecovery,
+    PostFishDelay,
+}
+
+/// Métricas acumuladas durante la sesión.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub casts: u64,
+    pub catches: u64,
+    pub timeouts: u64,
+    pub bait_purchases: u64,
+    pub fruit_stores: u64,
+    pub anti_macro_recoveries: u64,
+    pub anti_afk_actions: u64,
+}
+
+/// Eventos discretos emitidos para telemetría, logs y GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    PhaseChanged(MacroPhase),
+    CatchCompleted { total: u64 },
+    AntiMacroTriggered,
+    BaitPurchased { count: u32 },
+    FruitStored,
+    Error(String),
+}
+
+/// Resultado de ejecutar un único paso [`FishingSession::step`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepOutcome {
+    pub phase: MacroPhase,
+    pub events: Vec<SessionEvent>,
+    pub holding_click: bool,
+    pub last_target_y: Option<f32>,
+    pub last_bar_y: Option<f32>,
+    pub last_control_signal: f32,
+}
+
+/// Error propagado por [`FishingSession::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacroError {
+    Capture(CaptureError),
+    Input(InputError),
+    Config(String),
+}
+
+impl fmt::Display for MacroError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MacroError::Capture(e) => write!(f, "{e}"),
+            MacroError::Input(e) => write!(f, "{e}"),
+            MacroError::Config(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MacroError {}
+
+impl From<CaptureError> for MacroError {
+    fn from(e: CaptureError) -> Self {
+        MacroError::Capture(e)
+    }
+}
+
+impl From<InputError> for MacroError {
+    fn from(e: InputError) -> Self {
+        MacroError::Input(e)
+    }
+}
+
+/// Sesión de pesca autocontenida con buffer reutilizable y liberación segura de clic.
+pub struct FishingSession {
+    cfg: Config,
+    pd: PdController,
+    frame_buf: FrameBuffer,
+    phase: MacroPhase,
+    running: bool,
+    is_holding_click: bool,
+    has_focused_roblox: bool,
+    bait_loop_counter: u32,
+    wait_started_at: Option<Instant>,
+    last_reel_time: Option<Instant>,
+    last_input_resend: Option<Instant>,
+    last_anti_afk_time: Option<Instant>,
+    stats: SessionStats,
+    last_target_y: Option<f32>,
+    last_bar_y: Option<f32>,
+}
+
+impl FishingSession {
+    /// Construye una sesión en estado `Idle` con la configuración dada.
+    pub fn new(cfg: Config) -> Self {
+        let pd = PdController::new(PdParams::from(&cfg.controller));
+        Self {
+            cfg,
+            pd,
+            frame_buf: FrameBuffer::new_empty(),
+            phase: MacroPhase::Idle,
+            running: false,
+            is_holding_click: false,
+            has_focused_roblox: false,
+            bait_loop_counter: 0,
+            wait_started_at: None,
+            last_reel_time: None,
+            last_input_resend: None,
+            last_anti_afk_time: None,
+            stats: SessionStats::default(),
+            last_target_y: None,
+            last_bar_y: None,
+        }
+    }
+
+    /// Inicia (o reanuda) la sesión desde la fase `PreCast`.
+    pub fn start(&mut self) {
+        self.running = true;
+        self.has_focused_roblox = false;
+        self.wait_started_at = None;
+        self.last_reel_time = None;
+        self.last_input_resend = None;
+        self.pd.reset();
+        self.phase = MacroPhase::PreCast;
+    }
+
+    /// Pausa la sesión garantizando que el clic izquierdo quede liberado.
+    pub fn pause(&mut self, inp: &mut dyn InputBackend) -> Result<(), InputError> {
+        self.running = false;
+        self.phase = MacroPhase::Idle;
+        self.pd.reset();
+        self.wait_started_at = None;
+        self.last_reel_time = None;
+        self.safe_release(inp)
+    }
+
+    /// Garantiza la liberación del clic izquierdo si está activo (`safe_release`).
+    ///
+    /// Invariante de seguridad: debe invocarse al pausar, salir, perder el indicador
+    /// azul o alcanzar timeout para evitar que el ratón del usuario quede pegado.
+    pub fn safe_release(&mut self, inp: &mut dyn InputBackend) -> Result<(), InputError> {
+        if self.is_holding_click {
+            inp.mouse_up(MouseButton::Left)?;
+            self.is_holding_click = false;
+        }
+        Ok(())
+    }
+
+    /// Actualiza la configuración en caliente.
+    pub fn update_config(&mut self, cfg: Config) {
+        self.pd.set_params(PdParams::from(&cfg.controller));
+        self.cfg = cfg;
+    }
+
+    /// Fase actual de la máquina de estados.
+    pub fn phase(&self) -> MacroPhase {
+        self.phase
+    }
+
+    /// Indica si la sesión está activa.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Indica si el macro mantiene actualmente pulsado el clic izquierdo.
+    pub fn is_holding_click(&self) -> bool {
+        self.is_holding_click
+    }
+
+    /// Devuelve referencia a las métricas acumuladas.
+    pub fn stats(&self) -> &SessionStats {
+        &self.stats
+    }
+
+    /// Ejecuta un único tick no bloqueante de la fase actual.
+    pub fn step(
+        &mut self,
+        cap: &mut dyn CaptureBackend,
+        inp: &mut dyn InputBackend,
+        clk: &dyn Clock,
+    ) -> Result<StepOutcome, MacroError> {
+        let mut events = Vec::new();
+        if !self.running {
+            return Ok(self.build_outcome(events));
+        }
+
+        match self.phase {
+            MacroPhase::Idle => {}
+
+            MacroPhase::PreCast => {
+                let info = cap.info();
+                // Enfoque opcional de Roblox una sola vez por inicio de sesión.
+                if self.cfg.automation.focus_roblox_on_start && !self.has_focused_roblox {
+                    let _ = inp.focus_target_window("Roblox");
+                    self.sleep_secs(clk, self.cfg.timings.roblox_focus_delay_s);
+                    self.sleep_secs(clk, self.cfg.timings.roblox_post_focus_delay_s);
+                    self.has_focused_roblox = true;
+                }
+
+                // Compra automática de cebo común cada `loops_per_purchase`.
+                if self.cfg.automation.auto_buy_common_bait {
+                    self.bait_loop_counter = self.bait_loop_counter.saturating_add(1);
+                    if self.bait_loop_counter >= self.cfg.automation.loops_per_purchase {
+                        self.run_auto_buy_bait(inp, clk, info.screen_w, info.screen_h)?;
+                        self.bait_loop_counter = 0;
+                        self.stats.bait_purchases += 1;
+                        events.push(SessionEvent::BaitPurchased {
+                            count: self.cfg.automation.loops_per_purchase,
+                        });
+                    }
+                }
+
+                // Almacenamiento automático de fruta del diablo.
+                if self.cfg.automation.auto_store_devil_fruit {
+                    self.run_auto_store_fruit(inp, clk, info.screen_w, info.screen_h)?;
+                    self.stats.fruit_stores += 1;
+                    events.push(SessionEvent::FruitStored);
+                }
+
+                self.transition(MacroPhase::Casting, &mut events);
+            }
+
+            MacroPhase::Casting => {
+                let info = cap.info();
+                // Selección de caña (cambiar a otro slot y volver a la caña).
+                if let Some(other_key) = Key::from_name(&self.cfg.automation.anything_else_hotkey) {
+                    inp.key_tap(other_key)?;
+                    self.sleep_secs(clk, self.cfg.timings.rod_select_delay_s);
+                }
+                if let Some(rod_key) = Key::from_name(&self.cfg.automation.rod_hotkey) {
+                    inp.key_tap(rod_key)?;
+                    self.sleep_secs(clk, self.cfg.timings.rod_select_delay_s);
+                }
+
+                // Selección opcional del cebo superior.
+                if self.cfg.automation.auto_select_top_bait {
+                    let (bx, by) = self.cfg.points.bait_point.to_px(info.screen_w, info.screen_h);
+                    self.click_at(inp, clk, bx, by)?;
+                    self.sleep_secs(clk, self.cfg.timings.auto_select_bait_delay_s);
+                }
+
+                // Lanzamiento hacia `water_point`.
+                let (wx, wy) = self.cfg.points.water_point.to_px(info.screen_w, info.screen_h);
+                inp.move_mouse(wx, wy)?;
+                self.sleep_secs(clk, self.cfg.timings.cursor_move_delay_s);
+                inp.mouse_down(MouseButton::Left)?;
+                self.is_holding_click = true;
+                self.sleep_secs(clk, self.cfg.timings.cast_hold_s);
+                self.safe_release(inp)?;
+
+                self.stats.casts += 1;
+                let now = clk.now();
+                self.wait_started_at = Some(now);
+                if self.last_anti_afk_time.is_none() {
+                    self.last_anti_afk_time = Some(now);
+                }
+                self.transition(MacroPhase::WaitingBite, &mut events);
+            }
+
+            MacroPhase::WaitingBite => {
+                let now = clk.now();
+                let started = *self.wait_started_at.get_or_insert(now);
+                if now.duration_since(started).as_secs_f32() >= self.cfg.timings.recast_timeout_s {
+                    self.stats.timeouts += 1;
+                    self.safe_release(inp)?;
+                    self.transition(MacroPhase::PreCast, &mut events);
+                    return Ok(self.build_outcome(events));
+                }
+
+                // Anti-AFK periódico durante la espera.
+                if self.cfg.automation.anti_afk_enabled {
+                    let last = *self.last_anti_afk_time.get_or_insert(now);
+                    if now.duration_since(last).as_secs_f32()
+                        >= self.cfg.automation.anti_afk_interval_s
+                    {
+                        inp.key_tap(Key::Space)?;
+                        self.stats.anti_afk_actions += 1;
+                        self.last_anti_afk_time = Some(now);
+                    }
+                }
+
+                // Captura única: analiza anti-macro y presencia del minijuego en 1 pasada.
+                let info = cap.info();
+                let roi = self.cfg.roi.area.to_px(info.screen_w, info.screen_h);
+                cap.capture_roi(roi, &mut self.frame_buf)?;
+
+                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                    FrameObservation::AntiMacro { .. } if self.cfg.automation.anti_macro_enabled => {
+                        self.safe_release(inp)?;
+                        self.stats.anti_macro_recoveries += 1;
+                        events.push(SessionEvent::AntiMacroTriggered);
+                        self.transition(MacroPhase::AntiMacroRecovery, &mut events);
+                    }
+                    FrameObservation::Active(det) => {
+                        self.last_target_y = Some(det.target_y);
+                        self.last_bar_y = Some(det.bar_y);
+                        self.pd.reset();
+                        self.last_reel_time = Some(now);
+                        self.last_input_resend = Some(now);
+                        self.transition(MacroPhase::Reeling, &mut events);
+                    }
+                    _ => {
+                        self.sleep_secs(clk, self.cfg.timings.scan_loop_delay_s);
+                    }
+                }
+            }
+
+            MacroPhase::Reeling => {
+                let info = cap.info();
+                let roi = self.cfg.roi.area.to_px(info.screen_w, info.screen_h);
+                cap.capture_roi(roi, &mut self.frame_buf)?;
+                let now = clk.now();
+
+                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                    FrameObservation::Active(det) => {
+                        self.last_target_y = Some(det.target_y);
+                        self.last_bar_y = Some(det.bar_y);
+
+                        let dt_s = self
+                            .last_reel_time
+                            .map(|t| now.duration_since(t).as_secs_f32())
+                            .unwrap_or(1.0 / self.cfg.controller.target_hz.max(1) as f32);
+                        let should_hold = self.pd.update(det.target_y, det.bar_y, dt_s);
+                        self.last_reel_time = Some(now);
+
+                        let resend_due = self
+                            .last_input_resend
+                            .map(|t| {
+                                now.duration_since(t).as_secs_f32()
+                                    >= self.cfg.controller.state_resend_interval_s
+                            })
+                            .unwrap_or(true);
+
+                        if should_hold != self.is_holding_click || resend_due {
+                            if should_hold {
+                                inp.mouse_down(MouseButton::Left)?;
+                                self.is_holding_click = true;
+                            } else {
+                                inp.mouse_up(MouseButton::Left)?;
+                                self.is_holding_click = false;
+                            }
+                            self.last_input_resend = Some(now);
+                        }
+                    }
+                    FrameObservation::AntiMacro { .. } if self.cfg.automation.anti_macro_enabled => {
+                        self.safe_release(inp)?;
+                        self.stats.anti_macro_recoveries += 1;
+                        events.push(SessionEvent::AntiMacroTriggered);
+                        self.transition(MacroPhase::AntiMacroRecovery, &mut events);
+                    }
+                    _ => {
+                        // Al salir de `Reeling` (barra azul perdida o pez capturado), liberar siempre.
+                        self.safe_release(inp)?;
+                        self.pd.reset();
+                        self.stats.catches += 1;
+                        events.push(SessionEvent::CatchCompleted {
+                            total: self.stats.catches,
+                        });
+                        self.transition(MacroPhase::PostFishDelay, &mut events);
+                    }
+                }
+            }
+
+            MacroPhase::AntiMacroRecovery => {
+                let info = cap.info();
+                let roi = self.cfg.roi.area.to_px(info.screen_w, info.screen_h);
+                cap.capture_roi(roi, &mut self.frame_buf)?;
+
+                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                    FrameObservation::AntiMacro { .. } => {
+                        if let Some(key) = Key::from_name(&self.cfg.automation.anything_else_hotkey)
+                        {
+                            inp.key_tap(key)?;
+                        }
+                        self.sleep_secs(clk, self.cfg.automation.anti_macro_interval_s);
+                    }
+                    _ => {
+                        self.transition(MacroPhase::PreCast, &mut events);
+                    }
+                }
+            }
+
+            MacroPhase::PostFishDelay => {
+                self.sleep_secs(clk, self.cfg.timings.post_fish_delay_s);
+                self.transition(MacroPhase::PreCast, &mut events);
+            }
+        }
+
+        Ok(self.build_outcome(events))
+    }
+
+    fn run_auto_buy_bait(
+        &self,
+        inp: &mut dyn InputBackend,
+        clk: &dyn Clock,
+        w: u32,
+        h: u32,
+    ) -> Result<(), InputError> {
+        inp.key_tap(Key::Char('e'))?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_e_delay_s);
+
+        let (mx, my) = self.cfg.points.middle_point.to_px(w, h);
+        self.click_at(inp, clk, mx, my)?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_click_delay_s);
+
+        inp.type_text(&self.cfg.automation.loops_per_purchase.to_string())?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_type_delay_s);
+
+        let (lx, ly) = self.cfg.points.left_point.to_px(w, h);
+        self.click_at(inp, clk, lx, ly)?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_click_delay_s);
+
+        let (rx, ry) = self.cfg.points.right_point.to_px(w, h);
+        self.click_at(inp, clk, rx, ry)?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_click_delay_s);
+
+        self.click_at(inp, clk, mx, my)?;
+        self.sleep_secs(clk, self.cfg.timings.pre_cast_click_delay_s);
+        Ok(())
+    }
+
+    fn run_auto_store_fruit(
+        &self,
+        inp: &mut dyn InputBackend,
+        clk: &dyn Clock,
+        w: u32,
+        h: u32,
+    ) -> Result<(), InputError> {
+        if let Some(key) = Key::from_name(&self.cfg.automation.devil_fruit_hotkey) {
+            inp.key_tap(key)?;
+        }
+        self.sleep_secs(clk, self.cfg.timings.store_fruit_hotkey_delay_s);
+
+        let (sx, sy) = self.cfg.points.store_fruit_point.to_px(w, h);
+        self.click_at(inp, clk, sx, sy)?;
+        self.sleep_secs(clk, self.cfg.timings.store_fruit_click_delay_s);
+
+        inp.key_tap(Key::Shift)?;
+        self.sleep_secs(clk, self.cfg.timings.store_fruit_shift_delay_s);
+        inp.key_tap(Key::Backspace)?;
+        self.sleep_secs(clk, self.cfg.timings.store_fruit_backspace_delay_s);
+        inp.key_tap(Key::Shift)?;
+        Ok(())
+    }
+
+    fn click_at(
+        &self,
+        inp: &mut dyn InputBackend,
+        clk: &dyn Clock,
+        x: i32,
+        y: i32,
+    ) -> Result<(), InputError> {
+        inp.move_mouse(x, y)?;
+        self.sleep_secs(clk, self.cfg.timings.cursor_move_delay_s);
+        inp.mouse_down(MouseButton::Left)?;
+        inp.mouse_up(MouseButton::Left)?;
+        Ok(())
+    }
+
+    fn sleep_secs(&self, clk: &dyn Clock, secs: f32) {
+        let dur = duration_from_secs_clamped(secs);
+        if !dur.is_zero() {
+            clk.sleep_until(clk.now() + dur);
+        }
+    }
+
+    fn transition(&mut self, next: MacroPhase, events: &mut Vec<SessionEvent>) {
+        if self.phase != next {
+            self.phase = next;
+            events.push(SessionEvent::PhaseChanged(next));
+        }
+    }
+
+    fn build_outcome(&self, events: Vec<SessionEvent>) -> StepOutcome {
+        StepOutcome {
+            phase: self.phase,
+            events,
+            holding_click: self.is_holding_click,
+            last_target_y: self.last_target_y,
+            last_bar_y: self.last_bar_y,
+            last_control_signal: self.pd.last_control_signal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{CaptureInfo, Rect};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    struct FakeClock {
+        now: Cell<Instant>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+            }
+        }
+        fn advance(&self, secs: f32) {
+            self.now
+                .set(self.now.get() + Duration::from_secs_f32(secs));
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn sleep_until(&self, deadline: Instant) {
+            if deadline > self.now.get() {
+                self.now.set(deadline);
+            }
+        }
+    }
+
+    enum MockFrame {
+        Idle,
+        Black,
+        Active { target_y: u32, bar_y: u32 },
+    }
+
+    struct MockCapture {
+        mode: MockFrame,
+    }
+
+    impl MockCapture {
+        fn paint(&self, out: &mut FrameBuffer, w: u32, h: u32) {
+            out.resize_for(w, h);
+            let bg = match self.mode {
+                MockFrame::Black => (0u8, 0u8, 0u8),
+                _ => (100, 120, 140),
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    out.set_rgba(x, y, bg.0, bg.1, bg.2, 255);
+                }
+            }
+            if let MockFrame::Active { target_y, bar_y } = self.mode {
+                for x in 38..=42 {
+                    out.set_rgba(x, 30, 85, 170, 255, 255);
+                }
+                for x in 36..=44 {
+                    for y in 10..14 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
+                    for y in 185..189 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
+                    for y in target_y..target_y + 8 {
+                        out.set_rgba(x, y, 255, 255, 255, 255);
+                    }
+                    for y in bar_y..bar_y + 10 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
+                }
+            }
+        }
+    }
+
+    impl CaptureBackend for MockCapture {
+        fn capture_roi(&mut self, roi: Rect, out: &mut FrameBuffer) -> Result<(), CaptureError> {
+            self.paint(out, roi.w.max(80), roi.h.max(200));
+            Ok(())
+        }
+        fn capture_full(&mut self, out: &mut FrameBuffer) -> Result<(), CaptureError> {
+            self.paint(out, 1920, 1080);
+            Ok(())
+        }
+        fn info(&self) -> CaptureInfo {
+            CaptureInfo {
+                screen_w: 1920,
+                screen_h: 1080,
+                scale_factor: 1.0,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MockInput {
+        mouse_downs: u32,
+        mouse_ups: u32,
+        taps: Vec<Key>,
+        typed: Vec<String>,
+        focused: Vec<String>,
+    }
+
+    impl InputBackend for MockInput {
+        fn move_mouse(&mut self, _x: i32, _y: i32) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn mouse_down(&mut self, _button: MouseButton) -> Result<(), InputError> {
+            self.mouse_downs += 1;
+            Ok(())
+        }
+        fn mouse_up(&mut self, _button: MouseButton) -> Result<(), InputError> {
+            self.mouse_ups += 1;
+            Ok(())
+        }
+        fn key_tap(&mut self, key: Key) -> Result<(), InputError> {
+            self.taps.push(key);
+            Ok(())
+        }
+        fn key_down(&mut self, _key: Key) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn key_up(&mut self, _key: Key) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn type_text(&mut self, text: &str) -> Result<(), InputError> {
+            self.typed.push(text.to_string());
+            Ok(())
+        }
+        fn focus_target_window(&mut self, title_hint: &str) -> Result<bool, InputError> {
+            self.focused.push(title_hint.to_string());
+            Ok(true)
+        }
+    }
+
+    fn fast_config() -> Config {
+        let mut cfg = Config::optimized_defaults();
+        cfg.timings.cast_hold_s = 0.0;
+        cfg.timings.post_fish_delay_s = 0.0;
+        cfg.timings.scan_loop_delay_s = 0.0;
+        cfg.timings.rod_select_delay_s = 0.0;
+        cfg.timings.cursor_move_delay_s = 0.0;
+        cfg.timings.roblox_focus_delay_s = 0.0;
+        cfg.timings.roblox_post_focus_delay_s = 0.0;
+        cfg.timings.pre_cast_e_delay_s = 0.0;
+        cfg.timings.pre_cast_click_delay_s = 0.0;
+        cfg.timings.pre_cast_type_delay_s = 0.0;
+        cfg.timings.store_fruit_hotkey_delay_s = 0.0;
+        cfg.timings.store_fruit_click_delay_s = 0.0;
+        cfg.timings.store_fruit_shift_delay_s = 0.0;
+        cfg.timings.store_fruit_backspace_delay_s = 0.0;
+        cfg.timings.auto_select_bait_delay_s = 0.0;
+        cfg
+    }
+
+    #[test]
+    fn full_cycle_auto_buy_store_afk_anti_macro_and_safe_release() {
+        let mut cfg = fast_config();
+        cfg.automation.auto_buy_common_bait = true;
+        cfg.automation.loops_per_purchase = 1;
+        cfg.automation.auto_store_devil_fruit = true;
+        cfg.automation.anti_afk_enabled = true;
+        cfg.automation.anti_afk_interval_s = 5.0;
+        cfg.controller.state_resend_interval_s = 0.5;
+
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Idle,
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+
+        // PreCast -> Casting (enfoca Roblox, compra cebo, guarda fruta)
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::Casting);
+        assert_eq!(inp.focused, vec!["Roblox"]);
+        assert_eq!(inp.typed, vec!["1"]);
+        assert!(inp.taps.contains(&Key::Shift));
+        assert!(inp.taps.contains(&Key::Backspace));
+
+        // Casting -> WaitingBite
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::WaitingBite);
+        assert!(!out.holding_click);
+
+        // WaitingBite: anti-AFK dispara tras 5s
+        clk.advance(6.0);
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert!(inp.taps.contains(&Key::Space));
+        assert_eq!(session.stats().anti_afk_actions, 1);
+
+        // WaitingBite: detecta minijuego -> Reeling
+        cap.mode = MockFrame::Active {
+            target_y: 60,
+            bar_y: 120,
+        };
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::Reeling);
+
+        // Reeling: envía mouse_down (target_y < bar_y -> control <= 0 -> hold)
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert!(out.holding_click);
+        let downs_before = inp.mouse_downs;
+
+        // Reeling: reenvía estado tras `state_resend_interval_s`
+        clk.advance(0.6);
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert!(inp.mouse_downs > downs_before);
+
+        // Reeling: pérdida de barra azul -> safe_release() y PostFishDelay
+        cap.mode = MockFrame::Idle;
+        let ups_before = inp.mouse_ups;
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::PostFishDelay);
+        assert!(!out.holding_click);
+        assert_eq!(inp.mouse_ups, ups_before + 1);
+        assert_eq!(session.stats().catches, 1);
+
+        // Anti-macro en WaitingBite
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PostFish -> PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast -> Casting
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting -> WaitingBite
+        cap.mode = MockFrame::Black;
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::AntiMacroRecovery);
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // spams anything_else_hotkey
+        cap.mode = MockFrame::Idle;
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::PreCast);
+        assert_eq!(session.stats().anti_macro_recoveries, 1);
+    }
+
+    #[test]
+    fn pause_always_calls_safe_release() {
+        let mut cfg = fast_config();
+        let mut session = FishingSession::new(cfg.clone());
+        cfg.automation.auto_buy_common_bait = false;
+        session.update_config(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Active {
+                target_y: 60,
+                bar_y: 120,
+            },
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Reeling -> holding
+        assert!(session.is_holding_click());
+
+        let ups_before = inp.mouse_ups;
+        session.pause(&mut inp).unwrap();
+        assert!(!session.is_holding_click());
+        assert_eq!(session.phase(), MacroPhase::Idle);
+        assert_eq!(inp.mouse_ups, ups_before + 1);
+    }
+}

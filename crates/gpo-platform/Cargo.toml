@@ -1,0 +1,37 @@
+[package]
+name = "gpo-platform"
+version = "0.1.0"
+edition = "2021"
+description = "Adaptadores de plataforma (Windows, macOS, Linux X11/Wayland y mock) para gpo-fisher"
+
+[features]
+# `linux-wayland` requiere cabeceras de sistema (pipewire-devel, clang-devel) en Linux.
+# Desactivar con `--no-default-features` para compilar/probar en modo X11 o mock.
+default = ["linux-wayland"]
+linux-wayland = ["dep:ashpd", "dep:pipewire", "dep:futures-lite"]
+
+[dependencies]
+gpo-core = { path = "../gpo-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Multimedia",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xcap = "0.10"
+enigo = "0.6"
+global-hotkey = "0.7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+enigo = { version = "0.6", features = ["x11rb"] }
+global-hotkey = "0.7"
+ashpd = { version = "0.11", optional = true, default-features = false, features = ["async-std"] }
+pipewire = { version = "0.10", optional = true }
+futures-lite = { version = "2", optional = true }

@@ -1,0 +1,19 @@
+[package]
+name = "gpo-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Interfaz gráfica ligera (egui/eframe glow) para gpo-fisher con Snapshot Picker y telemetría en vivo"
+
+[features]
+default = []
+# Habilita notificaciones opcionales por webhook HTTPS (ureq) sin afectar el bucle PD.
+webhook = ["dep:ureq"]
+
+[dependencies]
+gpo-core = { path = "../gpo-core" }
+gpo-platform = { path = "../gpo-platform" }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+ureq = { version = "2.12", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wayland", "x11"] }

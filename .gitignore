@@ -1,0 +1,21 @@
+# Artefactos de compilación Rust
+/target/
+**/*.rs.bk
+
+# Configuración local del usuario (no subir coordenadas/webhooks privados)
+config.ini
+*.local.ini
+.env
+.env.*
+
+# Scripts Python heredados (no forman parte del repo Rust)
+GPOfishmacro8.py
+*fishmacro*.py
+*.py
+
+# Logs y archivos temporales del sistema / editor
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

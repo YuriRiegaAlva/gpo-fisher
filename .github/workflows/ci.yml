@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene:
+    name: Higiene del repositorio
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verificar que GPOfishmacro8.py no está rastreado
+        run: |
+          if git ls-files --error-unmatch GPOfishmacro8.py 2>/dev/null; then
+            echo "::error::GPOfishmacro8.py no debe estar rastreado en git."
+            exit 1
+          fi
+          echo "OK: GPOfishmacro8.py no está rastreado."
+
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    needs: hygiene
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Instalar dependencias de sistema (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            clang
+
+      - name: Test y Clippy (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets
+          cargo build --release -p gpo-gui
+          cargo build --release -p gpo-gui --features webhook
+
+      - name: Test y Build (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: |
+          cargo test -p gpo-core
+          cargo test -p gpo-platform --no-default-features
+          cargo build --release -p gpo-gui
