@@ -2,12 +2,13 @@
 //!
 //! **Propósito:** Coordinar las fases (`Idle`, `PreCast`, `Casting`, `WaitingBite`,
 //! `Reeling`, `AntiMacroRecovery`, `PostFishDelay`) reutilizando un único
-//! `FrameBuffer` y garantizando la liberación segura del botón izquierdo (`safe_release`).
+//! `FrameBuffer`, aplicando antirrebote al salir de `Reeling` y garantizando la
+//! liberación segura del botón izquierdo (`safe_release`).
 //!
 //! **Conexiones:**
 //! - Recibe implementaciones de `CaptureBackend`, `InputBackend` y `Clock` desde
 //!   `gpo-platform` (o mocks en tests unitarios).
-//! - Emite `SessionEvent` y expone `SessionStats` hacia `gpo-gui`.
+//! - Emite `SessionEvent` y expone `SessionStats` / `last_observation()` hacia `gpo-gui`.
 //!
 //! **Tipos principales expuestos:** `MacroPhase`, `SessionStats`, `SessionEvent`,
 //! `StepOutcome`, `MacroError`, `FishingSession`.
@@ -113,9 +114,12 @@ pub struct FishingSession {
     has_focused_roblox: bool,
     bait_loop_counter: u32,
     wait_started_at: Option<Instant>,
+    reeling_started_at: Option<Instant>,
+    reeling_miss_frames: u32,
     last_reel_time: Option<Instant>,
     last_input_resend: Option<Instant>,
     last_anti_afk_time: Option<Instant>,
+    last_observation: Option<FrameObservation>,
     stats: SessionStats,
     last_target_y: Option<f32>,
     last_bar_y: Option<f32>,
@@ -135,9 +139,12 @@ impl FishingSession {
             has_focused_roblox: false,
             bait_loop_counter: 0,
             wait_started_at: None,
+            reeling_started_at: None,
+            reeling_miss_frames: 0,
             last_reel_time: None,
             last_input_resend: None,
             last_anti_afk_time: None,
+            last_observation: None,
             stats: SessionStats::default(),
             last_target_y: None,
             last_bar_y: None,
@@ -149,6 +156,8 @@ impl FishingSession {
         self.running = true;
         self.has_focused_roblox = false;
         self.wait_started_at = None;
+        self.reeling_started_at = None;
+        self.reeling_miss_frames = 0;
         self.last_reel_time = None;
         self.last_input_resend = None;
         self.pd.reset();
@@ -161,6 +170,8 @@ impl FishingSession {
         self.phase = MacroPhase::Idle;
         self.pd.reset();
         self.wait_started_at = None;
+        self.reeling_started_at = None;
+        self.reeling_miss_frames = 0;
         self.last_reel_time = None;
         self.safe_release(inp)
     }
@@ -196,6 +207,11 @@ impl FishingSession {
     /// Indica si el macro mantiene actualmente pulsado el clic izquierdo.
     pub fn is_holding_click(&self) -> bool {
         self.is_holding_click
+    }
+
+    /// Devuelve la última observación producida por `analyze_frame`.
+    pub fn last_observation(&self) -> Option<FrameObservation> {
+        self.last_observation
     }
 
     /// Devuelve referencia a las métricas acumuladas.
@@ -265,13 +281,21 @@ impl FishingSession {
 
                 // Selección opcional del cebo superior.
                 if self.cfg.automation.auto_select_top_bait {
-                    let (bx, by) = self.cfg.points.bait_point.to_px(info.screen_w, info.screen_h);
+                    let (bx, by) = self
+                        .cfg
+                        .points
+                        .bait_point
+                        .to_px(info.screen_w, info.screen_h);
                     self.click_at(inp, clk, bx, by)?;
                     self.sleep_secs(clk, self.cfg.timings.auto_select_bait_delay_s);
                 }
 
                 // Lanzamiento hacia `water_point`.
-                let (wx, wy) = self.cfg.points.water_point.to_px(info.screen_w, info.screen_h);
+                let (wx, wy) = self
+                    .cfg
+                    .points
+                    .water_point
+                    .to_px(info.screen_w, info.screen_h);
                 inp.move_mouse(wx, wy)?;
                 self.sleep_secs(clk, self.cfg.timings.cursor_move_delay_s);
                 inp.mouse_down(MouseButton::Left)?;
@@ -310,12 +334,14 @@ impl FishingSession {
                     }
                 }
 
-                // Captura única: analiza anti-macro y presencia del minijuego en 1 pasada.
+                // Captura única: analiza anti-macro y presencia del minijuego en 1 lectura.
                 let info = cap.info();
                 let roi = self.cfg.roi.area.to_px(info.screen_w, info.screen_h);
                 cap.capture_roi(roi, &mut self.frame_buf)?;
 
-                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                let obs = analyze_frame(&self.frame_buf, &self.cfg.vision);
+                self.last_observation = Some(obs);
+                match obs {
                     FrameObservation::AntiMacro { .. } if self.cfg.automation.anti_macro_enabled => {
                         self.safe_release(inp)?;
                         self.stats.anti_macro_recoveries += 1;
@@ -326,6 +352,8 @@ impl FishingSession {
                         self.last_target_y = Some(det.target_y);
                         self.last_bar_y = Some(det.bar_y);
                         self.pd.reset();
+                        self.reeling_miss_frames = 0;
+                        self.reeling_started_at = Some(now);
                         self.last_reel_time = Some(now);
                         self.last_input_resend = Some(now);
                         self.transition(MacroPhase::Reeling, &mut events);
@@ -342,8 +370,11 @@ impl FishingSession {
                 cap.capture_roi(roi, &mut self.frame_buf)?;
                 let now = clk.now();
 
-                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                let obs = analyze_frame(&self.frame_buf, &self.cfg.vision);
+                self.last_observation = Some(obs);
+                match obs {
                     FrameObservation::Active(det) => {
+                        self.reeling_miss_frames = 0;
                         self.last_target_y = Some(det.target_y);
                         self.last_bar_y = Some(det.bar_y);
 
@@ -375,19 +406,34 @@ impl FishingSession {
                     }
                     FrameObservation::AntiMacro { .. } if self.cfg.automation.anti_macro_enabled => {
                         self.safe_release(inp)?;
+                        self.reeling_miss_frames = 0;
+                        self.reeling_started_at = None;
                         self.stats.anti_macro_recoveries += 1;
                         events.push(SessionEvent::AntiMacroTriggered);
                         self.transition(MacroPhase::AntiMacroRecovery, &mut events);
                     }
                     _ => {
-                        // Al salir de `Reeling` (barra azul perdida o pez capturado), liberar siempre.
-                        self.safe_release(inp)?;
-                        self.pd.reset();
-                        self.stats.catches += 1;
-                        events.push(SessionEvent::CatchCompleted {
-                            total: self.stats.catches,
-                        });
-                        self.transition(MacroPhase::PostFishDelay, &mut events);
+                        // Antirrebote: esperar `reeling_miss_frames` frames perdidos antes de
+                        // salir de `Reeling` para evitar cortes por parpadeo o reflejos de agua.
+                        self.reeling_miss_frames = self.reeling_miss_frames.saturating_add(1);
+                        if self.reeling_miss_frames >= self.cfg.vision.reeling_miss_frames.max(1) {
+                            self.safe_release(inp)?;
+                            self.pd.reset();
+                            let elapsed = self
+                                .reeling_started_at
+                                .take()
+                                .map(|t| now.duration_since(t).as_secs_f32())
+                                .unwrap_or(0.0);
+                            self.reeling_miss_frames = 0;
+
+                            if elapsed >= self.cfg.timings.min_catch_duration_s {
+                                self.stats.catches += 1;
+                                events.push(SessionEvent::CatchCompleted {
+                                    total: self.stats.catches,
+                                });
+                            }
+                            self.transition(MacroPhase::PostFishDelay, &mut events);
+                        }
                     }
                 }
             }
@@ -397,7 +443,9 @@ impl FishingSession {
                 let roi = self.cfg.roi.area.to_px(info.screen_w, info.screen_h);
                 cap.capture_roi(roi, &mut self.frame_buf)?;
 
-                match analyze_frame(&self.frame_buf, &self.cfg.vision) {
+                let obs = analyze_frame(&self.frame_buf, &self.cfg.vision);
+                self.last_observation = Some(obs);
+                match obs {
                     FrameObservation::AntiMacro { .. } => {
                         if let Some(key) = Key::from_name(&self.cfg.automation.anything_else_hotkey)
                         {
@@ -571,8 +619,12 @@ mod tests {
                 }
             }
             if let MockFrame::Active { target_y, bar_y } = self.mode {
-                for x in 38..=42 {
-                    out.set_rgba(x, 30, 85, 170, 255, 255);
+                for y in 10..=189 {
+                    out.set_rgba(35, y, 25, 25, 25, 255);
+                    out.set_rgba(45, y, 25, 25, 25, 255);
+                    for x in 38..=42 {
+                        out.set_rgba(x, y, 85, 170, 255, 255);
+                    }
                 }
                 for x in 36..=44 {
                     for y in 10..14 {
@@ -680,6 +732,8 @@ mod tests {
         cfg.automation.anti_afk_enabled = true;
         cfg.automation.anti_afk_interval_s = 5.0;
         cfg.controller.state_resend_interval_s = 0.5;
+        cfg.vision.reeling_miss_frames = 3;
+        cfg.timings.min_catch_duration_s = 0.5;
 
         let mut session = FishingSession::new(cfg);
         let mut cap = MockCapture {
@@ -727,12 +781,16 @@ mod tests {
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap();
         assert!(inp.mouse_downs > downs_before);
 
-        // Reeling: pérdida de barra azul -> safe_release() y PostFishDelay
+        // Reeling: pérdida sostenida (3 frames) -> safe_release() y PostFishDelay
         cap.mode = MockFrame::Idle;
         let ups_before = inp.mouse_ups;
-        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
-        assert_eq!(out.phase, MacroPhase::PostFishDelay);
-        assert!(!out.holding_click);
+        let out1 = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out1.phase, MacroPhase::Reeling);
+        let out2 = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out2.phase, MacroPhase::Reeling);
+        let out3 = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out3.phase, MacroPhase::PostFishDelay);
+        assert!(!out3.holding_click);
         assert_eq!(inp.mouse_ups, ups_before + 1);
         assert_eq!(session.stats().catches, 1);
 
@@ -748,6 +806,81 @@ mod tests {
         let out = session.step(&mut cap, &mut inp, &clk).unwrap();
         assert_eq!(out.phase, MacroPhase::PreCast);
         assert_eq!(session.stats().anti_macro_recoveries, 1);
+    }
+
+    #[test]
+    fn reeling_survives_transient_idle_frames() {
+        let mut cfg = fast_config();
+        cfg.vision.reeling_miss_frames = 5;
+
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Active {
+                target_y: 60,
+                bar_y: 120,
+            },
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Active
+
+        // 4 frames Idle consecutivos no deben sacar al macro de Reeling.
+        cap.mode = MockFrame::Idle;
+        for _ in 0..4 {
+            let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+            assert_eq!(out.phase, MacroPhase::Reeling);
+        }
+
+        // Al recuperar un frame Active, el contador se reinicia.
+        cap.mode = MockFrame::Active {
+            target_y: 60,
+            bar_y: 120,
+        };
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::Reeling);
+
+        // Otros 4 Idle consecutivos tampoco lo sacan.
+        cap.mode = MockFrame::Idle;
+        for _ in 0..4 {
+            let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+            assert_eq!(out.phase, MacroPhase::Reeling);
+        }
+    }
+
+    #[test]
+    fn short_noise_spike_does_not_count_as_catch() {
+        let mut cfg = fast_config();
+        cfg.vision.reeling_miss_frames = 2;
+        cfg.timings.min_catch_duration_s = 0.50;
+
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Active {
+                target_y: 60,
+                bar_y: 120,
+            },
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+
+        // Se pierde inmediatamente en 0.1s (< 0.5s).
+        cap.mode = MockFrame::Idle;
+        clk.advance(0.1);
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap();
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::PostFishDelay);
+        assert_eq!(session.stats().catches, 0);
+        assert!(!out.events.iter().any(|e| matches!(e, SessionEvent::CatchCompleted { .. })));
     }
 
     #[test]

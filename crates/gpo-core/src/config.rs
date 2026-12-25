@@ -67,6 +67,10 @@ pub struct VisionConfig {
     pub black_screen_threshold: f32,
     pub band_width_px: u32,
     pub gap_tolerance_mult: f32,
+    /// Límite superior de píxeles recortados como borde estático en cada extremo.
+    pub max_border_px: u32,
+    /// Frames no activos consecutivos necesarios para salir de `Reeling`.
+    pub reeling_miss_frames: u32,
 }
 
 /// Parámetros del controlador PD y frecuencia objetivo del bucle de pesca.
@@ -89,6 +93,8 @@ pub struct TimingsConfig {
     pub cast_hold_s: f32,
     pub recast_timeout_s: f32,
     pub post_fish_delay_s: f32,
+    /// Duración mínima en `Reeling` para contar una captura real (evita falsos positivos por ruido).
+    pub min_catch_duration_s: f32,
     pub scan_loop_delay_s: f32,
     pub rod_select_delay_s: f32,
     pub cursor_move_delay_s: f32,
@@ -203,21 +209,22 @@ impl Config {
                 },
             },
             vision: VisionConfig {
-                // Azul indicador RGB(85, 170, 255) -> H=210, S=0.67, V=1.0 (±25 RGB)
+                // Azul indicador RGB(85, 170, 255) -> H=210, S=0.67, V=1.0
+                // s_max=0.78 rechaza el agua saturada del océano (S=0.92..1.00)
                 blue: HsvRange {
-                    h_min: 195.0,
-                    h_max: 225.0,
-                    s_min: 0.40,
-                    s_max: 1.0,
-                    v_min: 0.70,
+                    h_min: 198.0,
+                    h_max: 222.0,
+                    s_min: 0.45,
+                    s_max: 0.78,
+                    v_min: 0.55,
                     v_max: 1.0,
                 },
-                // Blanco objetivo RGB(255, 255, 255) tolerante a iluminación
+                // Blanco objetivo RGB(255, 255, 255); s_max=0.28 tolera tinte cian JPEG/AA
                 white: HsvRange {
                     h_min: 0.0,
                     h_max: 360.0,
                     s_min: 0.0,
-                    s_max: 0.15,
+                    s_max: 0.28,
                     v_min: 0.85,
                     v_max: 1.0,
                 },
@@ -234,6 +241,8 @@ impl Config {
                 black_screen_threshold: 0.50,
                 band_width_px: 3,
                 gap_tolerance_mult: 2.0,
+                max_border_px: 6,
+                reeling_miss_frames: 5,
             },
             controller: ControllerConfig {
                 kp: 0.90,
@@ -250,6 +259,7 @@ impl Config {
                 cast_hold_s: 1.0,
                 recast_timeout_s: 30.0,
                 post_fish_delay_s: 2.0,
+                min_catch_duration_s: 0.50,
                 scan_loop_delay_s: 0.05,
                 rod_select_delay_s: 0.5,
                 cursor_move_delay_s: 0.05,
@@ -398,6 +408,10 @@ impl Config {
             ("vision", "gap_tolerance_mult") => {
                 self.vision.gap_tolerance_mult = parse_f32(val, line)?
             }
+            ("vision", "max_border_px") => self.vision.max_border_px = parse_u32(val, line)?,
+            ("vision", "reeling_miss_frames") => {
+                self.vision.reeling_miss_frames = parse_u32(val, line)?
+            }
 
             ("controller", "kp") => self.controller.kp = parse_f32(val, line)?,
             ("controller", "kd") => self.controller.kd = parse_f32(val, line)?,
@@ -419,6 +433,9 @@ impl Config {
             ("timings", "recast_timeout_s") => self.timings.recast_timeout_s = parse_f32(val, line)?,
             ("timings", "post_fish_delay_s") => {
                 self.timings.post_fish_delay_s = parse_f32(val, line)?
+            }
+            ("timings", "min_catch_duration_s") => {
+                self.timings.min_catch_duration_s = parse_f32(val, line)?
             }
             ("timings", "scan_loop_delay_s") => {
                 self.timings.scan_loop_delay_s = parse_f32(val, line)?
@@ -577,6 +594,16 @@ impl Config {
                 "gap_tolerance_mult debe ser >= 0.0".to_string(),
             ));
         }
+        if self.vision.max_border_px > 32 {
+            return Err(ConfigError::Validation(
+                "max_border_px debe estar en 0..=32".to_string(),
+            ));
+        }
+        if self.vision.reeling_miss_frames == 0 {
+            return Err(ConfigError::Validation(
+                "reeling_miss_frames debe ser >= 1".to_string(),
+            ));
+        }
 
         let c = &self.controller;
         if !c.kp.is_finite() || c.kp < 0.0 {
@@ -623,6 +650,7 @@ impl Config {
             ("cast_hold_s", t.cast_hold_s),
             ("recast_timeout_s", t.recast_timeout_s),
             ("post_fish_delay_s", t.post_fish_delay_s),
+            ("min_catch_duration_s", t.min_catch_duration_s),
             ("scan_loop_delay_s", t.scan_loop_delay_s),
             ("rod_select_delay_s", t.rod_select_delay_s),
             ("cursor_move_delay_s", t.cursor_move_delay_s),
@@ -711,6 +739,8 @@ black_v_max = {:.3}
 black_screen_threshold = {:.3}
 band_width_px = {}
 gap_tolerance_mult = {:.2}
+max_border_px = {}
+reeling_miss_frames = {}
 
 [controller]
 kp = {:.2}
@@ -727,6 +757,7 @@ state_resend_interval_s = {:.2}
 cast_hold_s = {:.2}
 recast_timeout_s = {:.2}
 post_fish_delay_s = {:.2}
+min_catch_duration_s = {:.2}
 scan_loop_delay_s = {:.3}
 rod_select_delay_s = {:.2}
 cursor_move_delay_s = {:.2}
@@ -806,6 +837,8 @@ url = \"{}\"
             self.vision.black_screen_threshold,
             self.vision.band_width_px,
             self.vision.gap_tolerance_mult,
+            self.vision.max_border_px,
+            self.vision.reeling_miss_frames,
             self.controller.kp,
             self.controller.kd,
             self.controller.clamp,
@@ -818,6 +851,7 @@ url = \"{}\"
             self.timings.cast_hold_s,
             self.timings.recast_timeout_s,
             self.timings.post_fish_delay_s,
+            self.timings.min_catch_duration_s,
             self.timings.scan_loop_delay_s,
             self.timings.rod_select_delay_s,
             self.timings.cursor_move_delay_s,
@@ -1016,5 +1050,35 @@ mod tests {
 
         parsed.platform.monitor_index = 2;
         assert!(parsed.to_ini().contains("monitor_index = 2"));
+    }
+
+    #[test]
+    fn detection_tuning_fields_defaults_compat_and_validation() {
+        let defaults = Config::optimized_defaults();
+        assert_eq!(defaults.vision.max_border_px, 6);
+        assert_eq!(defaults.vision.reeling_miss_frames, 5);
+        assert!((defaults.timings.min_catch_duration_s - 0.50).abs() < 1e-4);
+
+        // Retrocompatibilidad si faltan claves nuevas.
+        let legacy = "[vision]\nband_width_px = 3\n[timings]\ncast_hold_s = 1.0\n";
+        let parsed = Config::parse(legacy).expect("parse legacy tuning");
+        assert_eq!(parsed.vision.max_border_px, 6);
+        assert_eq!(parsed.vision.reeling_miss_frames, 5);
+        assert!((parsed.timings.min_catch_duration_s - 0.50).abs() < 1e-4);
+
+        // Roundtrip.
+        let custom = Config::parse(
+            "[vision]\nmax_border_px = 4\nreeling_miss_frames = 7\n[timings]\nmin_catch_duration_s = 0.80\n",
+        )
+        .expect("parse custom tuning");
+        let reparsed = Config::parse(&custom.to_ini()).expect("roundtrip tuning");
+        assert_eq!(reparsed.vision.max_border_px, 4);
+        assert_eq!(reparsed.vision.reeling_miss_frames, 7);
+        assert!((reparsed.timings.min_catch_duration_s - 0.80).abs() < 1e-4);
+
+        // Validación de límites.
+        assert!(Config::parse("[vision]\nmax_border_px = 33\n").is_err());
+        assert!(Config::parse("[vision]\nreeling_miss_frames = 0\n").is_err());
+        assert!(Config::parse("[timings]\nmin_catch_duration_s = -0.1\n").is_err());
     }
 }

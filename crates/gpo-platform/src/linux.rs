@@ -126,9 +126,13 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     let stored_token = (!cfg.platform.wayland_restore_token.trim().is_empty())
         .then_some(cfg.platform.wayland_restore_token.trim());
 
-    // Ciclo de vida del restore_token: enviamos el token previo si existe para
-    // intentar omitir el diálogo del compositor, y devolvemos el nuevo token para
-    // que `gpo-gui` lo persista en `config.ini`.
+    // Primero intentar sesión combinada `RemoteDesktop + ScreenCast`: un solo diálogo,
+    // un solo `restore_token` y entrada nativa sobre ventanas Wayland (p. ej. Roblox/Sober).
+    if let Ok(rd_bundle) = try_create_wayland_remote_desktop_bundle(cfg, stored_token) {
+        return Ok(rd_bundle);
+    }
+
+    // Fallback 1: solo `ScreenCast` + `X11Input` (útil si el compositor no expone RemoteDesktop).
     let portal_res = request_wayland_screencast(stored_token);
 
     let (capture, restore_token, backend_name, origin): (
@@ -152,18 +156,18 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
                 fallback
             };
             warnings.push(
-                "Portal XDG ScreenCast autorizado; captura activa vía PipeWire en hilo dedicado."
+                "Portal RemoteDesktop no disponible o rechazado; usando ScreenCast + XWayland (las ventanas Wayland nativas como Sober requieren permiso RemoteDesktop para recibir clics)."
                     .to_string(),
             );
             (
                 Box::new(WaylandPortalCapture::new(node_id, width, height, pw_fd)),
                 new_token,
-                "linux-wayland",
+                "linux-wayland-xwayland-input",
                 origin,
             )
         }
         Err(portal_err) => {
-            // Si el portal falla o fue cancelado, intentar fallback explícito a XWayland/X11.
+            // Fallback 2: XWayland/X11 completo si el portal no está disponible o se canceló.
             match X11Capture::new(cfg.platform.monitor_index) {
                 Ok((x11_cap, x11_warnings)) => {
                     let origin = (x11_cap.origin_x, x11_cap.origin_y);
@@ -190,7 +194,7 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     let (hotkeys, hk_warnings) = LinuxHotkeys::new_or_noop(cfg);
     warnings.extend(hk_warnings);
     warnings.push(
-        "En Wayland la entrada sintética usa XWayland y los atajos globales/enfoque de ventana dependen del compositor; use los controles de la GUI si un atajo no responde."
+        "En Wayland los atajos globales y el enfoque de ventana dependen del compositor; use los controles de la GUI si un atajo no responde."
             .to_string(),
     );
 
@@ -203,6 +207,357 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
         warnings,
         restore_token,
     })
+}
+
+/// Abre una sesión combinada `RemoteDesktop + ScreenCast` usando `ashpd 0.11.1`.
+///
+/// Un único diálogo solicita permiso de captura + ratón/teclado y devuelve un solo
+/// `restore_token`. La sesión se mantiene viva en el hilo `gpo-wayland-input`, y
+/// `PlatformBundle` destruye `capture` (PipeWire) antes que `input` (sesión portal).
+#[cfg(feature = "linux-wayland")]
+fn try_create_wayland_remote_desktop_bundle(
+    cfg: &Config,
+    restore_token: Option<&str>,
+) -> Result<PlatformBundle, String> {
+    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+    use ashpd::desktop::PersistMode;
+
+    enum PortalInputCmd {
+        MoveMouse {
+            x: f64,
+            y: f64,
+            reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        },
+        MouseButton {
+            button: i32,
+            pressed: bool,
+            reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        },
+        KeySym {
+            keysym: i32,
+            pressed: bool,
+            reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+        },
+        Shutdown,
+    }
+
+    struct WaylandPortalInput {
+        cmd_tx: Option<std::sync::mpsc::Sender<PortalInputCmd>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaylandPortalInput {
+        fn send<F>(&mut self, build: F) -> Result<(), InputError>
+        where
+            F: FnOnce(std::sync::mpsc::SyncSender<Result<(), String>>) -> PortalInputCmd,
+        {
+            let Some(tx) = self.cmd_tx.as_ref() else {
+                return Err(InputError::Backend(
+                    "Sesión RemoteDesktop Wayland cerrada.".to_string(),
+                ));
+            };
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            tx.send(build(reply_tx)).map_err(|_| {
+                InputError::Backend("Hilo RemoteDesktop Wayland desconectado.".to_string())
+            })?;
+            match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(msg)) => Err(InputError::Backend(msg)),
+                Err(_) => Err(InputError::Backend(
+                    "Tiempo de espera agotado enviando evento a RemoteDesktop Wayland.".to_string(),
+                )),
+            }
+        }
+    }
+
+    impl Drop for WaylandPortalInput {
+        fn drop(&mut self) {
+            if let Some(tx) = self.cmd_tx.take() {
+                let _ = tx.send(PortalInputCmd::Shutdown);
+            }
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl InputBackend for WaylandPortalInput {
+        fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), InputError> {
+            // `NotifyPointerMotionAbsolute` recibe coordenadas locales del stream elegido.
+            self.send(|reply| PortalInputCmd::MoveMouse {
+                x: x.max(0) as f64,
+                y: y.max(0) as f64,
+                reply,
+            })
+        }
+
+        fn mouse_down(&mut self, button: MouseButton) -> Result<(), InputError> {
+            let code = mouse_button_to_evdev(button);
+            self.send(|reply| PortalInputCmd::MouseButton {
+                button: code,
+                pressed: true,
+                reply,
+            })
+        }
+
+        fn mouse_up(&mut self, button: MouseButton) -> Result<(), InputError> {
+            let code = mouse_button_to_evdev(button);
+            self.send(|reply| PortalInputCmd::MouseButton {
+                button: code,
+                pressed: false,
+                reply,
+            })
+        }
+
+        fn key_tap(&mut self, key: Key) -> Result<(), InputError> {
+            self.key_down(key)?;
+            self.key_up(key)
+        }
+
+        fn key_down(&mut self, key: Key) -> Result<(), InputError> {
+            let keysym = key_to_x11_keysym(key)?;
+            self.send(|reply| PortalInputCmd::KeySym {
+                keysym,
+                pressed: true,
+                reply,
+            })
+        }
+
+        fn key_up(&mut self, key: Key) -> Result<(), InputError> {
+            let keysym = key_to_x11_keysym(key)?;
+            self.send(|reply| PortalInputCmd::KeySym {
+                keysym,
+                pressed: false,
+                reply,
+            })
+        }
+
+        fn focus_target_window(&mut self, _title_hint: &str) -> Result<bool, InputError> {
+            // Wayland prohíbe robar foco entre ventanas desde clientes externos.
+            Ok(false)
+        }
+    }
+
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
+        Result<(u32, u32, u32, std::os::fd::OwnedFd, Option<String>, bool), String>,
+    >(1);
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PortalInputCmd>();
+    let token_owned = restore_token.map(ToOwned::to_owned);
+
+    let worker = std::thread::Builder::new()
+        .name("gpo-wayland-input".to_string())
+        .spawn(move || {
+            futures_lite::future::block_on(async move {
+                let init_res = async {
+                    let rd = RemoteDesktop::new()
+                        .await
+                        .map_err(|e| format!("RemoteDesktop::new falló: {e}"))?;
+                    let sc = Screencast::new()
+                        .await
+                        .map_err(|e| format!("Screencast::new falló: {e}"))?;
+                    let session = rd
+                        .create_session()
+                        .await
+                        .map_err(|e| format!("create_session falló: {e}"))?;
+
+                    rd.select_devices(
+                        &session,
+                        DeviceType::Keyboard | DeviceType::Pointer,
+                        token_owned.as_deref(),
+                        PersistMode::Application,
+                    )
+                    .await
+                    .map_err(|e| format!("select_devices falló: {e}"))?;
+
+                    sc.select_sources(
+                        &session,
+                        CursorMode::Hidden,
+                        SourceType::Monitor.into(),
+                        false,
+                        None,
+                        PersistMode::Application,
+                    )
+                    .await
+                    .map_err(|e| format!("select_sources falló: {e}"))?;
+
+                    let resp = rd
+                        .start(&session, None)
+                        .await
+                        .map_err(|e| format!("start RemoteDesktop falló: {e}"))?
+                        .response()
+                        .map_err(|e| format!("permiso RemoteDesktop rechazado: {e}"))?;
+
+                    let devices = resp.devices();
+                    if !devices.contains(DeviceType::Pointer) {
+                        return Err(
+                            "el usuario no autorizó control de puntero en RemoteDesktop".to_string(),
+                        );
+                    }
+                    let has_keyboard = devices.contains(DeviceType::Keyboard);
+                    let stream = resp
+                        .streams()
+                        .and_then(|s| s.first())
+                        .ok_or_else(|| "el portal combinado no devolvió stream de video".to_string())?;
+                    let (w, h) = stream.size().unwrap_or((1920, 1080));
+                    let node_id = stream.pipe_wire_node_id();
+                    let new_token = resp.restore_token().map(ToOwned::to_owned);
+                    let pw_fd = sc
+                        .open_pipe_wire_remote(&session)
+                        .await
+                        .map_err(|e| format!("open_pipe_wire_remote falló: {e}"))?;
+
+                    Ok((
+                        rd,
+                        session,
+                        node_id,
+                        w.max(1) as u32,
+                        h.max(1) as u32,
+                        pw_fd,
+                        new_token,
+                        has_keyboard,
+                    ))
+                }
+                .await;
+
+                let (rd, session, node_id, w, h, pw_fd, new_token, has_keyboard) = match init_res {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                if init_tx
+                    .send(Ok((node_id, w, h, pw_fd, new_token, has_keyboard)))
+                    .is_err()
+                {
+                    let _ = session.close().await;
+                    return;
+                }
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        PortalInputCmd::MoveMouse { x, y, reply } => {
+                            let res = rd
+                                .notify_pointer_motion_absolute(&session, node_id, x, y)
+                                .await
+                                .map_err(|e| format!("notify_pointer_motion_absolute falló: {e}"));
+                            let _ = reply.send(res);
+                        }
+                        PortalInputCmd::MouseButton {
+                            button,
+                            pressed,
+                            reply,
+                        } => {
+                            let state = if pressed {
+                                ashpd::desktop::remote_desktop::KeyState::Pressed
+                            } else {
+                                ashpd::desktop::remote_desktop::KeyState::Released
+                            };
+                            let res = rd
+                                .notify_pointer_button(&session, button, state)
+                                .await
+                                .map_err(|e| format!("notify_pointer_button falló: {e}"));
+                            let _ = reply.send(res);
+                        }
+                        PortalInputCmd::KeySym {
+                            keysym,
+                            pressed,
+                            reply,
+                        } => {
+                            let state = if pressed {
+                                ashpd::desktop::remote_desktop::KeyState::Pressed
+                            } else {
+                                ashpd::desktop::remote_desktop::KeyState::Released
+                            };
+                            let res = rd
+                                .notify_keyboard_keysym(&session, keysym, state)
+                                .await
+                                .map_err(|e| format!("notify_keyboard_keysym falló: {e}"));
+                            let _ = reply.send(res);
+                        }
+                        PortalInputCmd::Shutdown => break,
+                    }
+                }
+
+                let _ = session.close().await;
+            });
+        })
+        .map_err(|e| format!("no se pudo crear hilo gpo-wayland-input: {e}"))?;
+
+    let (node_id, width, height, pw_fd, new_token, has_keyboard) = init_rx
+        .recv()
+        .map_err(|_| "hilo gpo-wayland-input terminó inesperadamente.".to_string())??;
+
+    let capture = WaylandPortalCapture::new(node_id, width, height, pw_fd);
+    let input = WaylandPortalInput {
+        cmd_tx: Some(cmd_tx),
+        worker: Some(worker),
+    };
+    let (hotkeys, mut warnings) = LinuxHotkeys::new_or_noop(cfg);
+    warnings.push(
+        "Portal combinado RemoteDesktop + ScreenCast activo (entrada nativa Wayland + PipeWire)."
+            .to_string(),
+    );
+    if !has_keyboard {
+        warnings.push(
+            "RemoteDesktop autorizó puntero pero no teclado; atajos de caña/tienda pueden fallar."
+                .to_string(),
+        );
+    }
+    warnings.push(
+        "En Wayland los atajos globales y el enfoque de ventana dependen del compositor; use los controles de la GUI si un atajo no responde."
+            .to_string(),
+    );
+
+    Ok(PlatformBundle {
+        capture: Box::new(capture),
+        input: Box::new(input),
+        hotkeys: Box::new(hotkeys),
+        clock: Box::new(SystemClock),
+        backend_name: "linux-wayland-remotedesktop",
+        warnings,
+        restore_token: new_token,
+    })
+}
+
+#[cfg(feature = "linux-wayland")]
+fn mouse_button_to_evdev(button: MouseButton) -> i32 {
+    match button {
+        MouseButton::Left => 0x110,   // BTN_LEFT
+        MouseButton::Right => 0x111,  // BTN_RIGHT
+        MouseButton::Middle => 0x112, // BTN_MIDDLE
+    }
+}
+
+#[cfg(feature = "linux-wayland")]
+fn key_to_x11_keysym(key: Key) -> Result<i32, InputError> {
+    match key {
+        Key::Digit0 => Ok(0x0030),
+        Key::Digit1 => Ok(0x0031),
+        Key::Digit2 => Ok(0x0032),
+        Key::Digit3 => Ok(0x0033),
+        Key::Digit4 => Ok(0x0034),
+        Key::Digit5 => Ok(0x0035),
+        Key::Digit6 => Ok(0x0036),
+        Key::Digit7 => Ok(0x0037),
+        Key::Digit8 => Ok(0x0038),
+        Key::Digit9 => Ok(0x0039),
+        Key::Shift => Ok(0xffe1),     // XK_Shift_L
+        Key::Backspace => Ok(0xff08), // XK_BackSpace
+        Key::Space => Ok(0x0020),     // XK_space
+        Key::Escape => Ok(0xff1b),    // XK_Escape
+        Key::Enter => Ok(0xff0d),     // XK_Return
+        Key::Tab => Ok(0xff09),       // XK_Tab
+        Key::F1 => Ok(0xffbe),        // XK_F1
+        Key::F2 => Ok(0xffbf),        // XK_F2
+        Key::F3 => Ok(0xffc0),        // XK_F3
+        Key::Char(c) if (' '..='~').contains(&c) => Ok(c as i32),
+        Key::Char(c) => Err(InputError::Backend(format!(
+            "Tecla no soportada en Wayland RemoteDesktop: '{c}'"
+        ))),
+    }
 }
 
 #[cfg(not(feature = "linux-wayland"))]

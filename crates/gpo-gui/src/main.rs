@@ -29,7 +29,7 @@ use gpo_core::config::Config;
 use gpo_core::frame::{FrameBuffer, HsvRange};
 use gpo_core::state::{FishingSession, MacroPhase, SessionEvent, SessionStats};
 use gpo_core::vision::{analyze_frame, FrameObservation};
-use gpo_core::HotkeyAction;
+use gpo_core::{HotkeyAction, MouseButton};
 use gpo_platform::{
     check_platform_permissions, create_mock_backends, create_platform_backends, PlatformBundle,
 };
@@ -43,6 +43,7 @@ enum WorkerCommand {
     ReloadConfig(Box<Config>),
     ResetBackend(Box<Config>),
     CaptureSnapshot,
+    TestClick,
     Shutdown,
 }
 
@@ -65,6 +66,8 @@ struct PreviewSnapshot {
     bar_y: Option<f32>,
     track_top_y: Option<u32>,
     track_bottom_y: Option<u32>,
+    blue_x: Option<u32>,
+    status_label: &'static str,
     holding_click: bool,
     phase: MacroPhase,
     loop_dt_ms: f32,
@@ -310,6 +313,54 @@ fn spawn_worker(
                                 }
                             }
                         }
+                        Ok(WorkerCommand::TestClick) => {
+                            if state.session.is_running() {
+                                let _ = ui_tx.send(UiUpdate::Event(
+                                    "Pausa el macro antes de usar «Probar clic».".to_string(),
+                                ));
+                            } else {
+                                let info = state.bundle.capture.info();
+                                let (wx, wy) =
+                                    cfg.points.water_point.to_px(info.screen_w, info.screen_h);
+                                let move_res = state.bundle.input.move_mouse(wx, wy);
+                                let down_res = match move_res {
+                                    Ok(()) => state.bundle.input.mouse_down(MouseButton::Left),
+                                    Err(e) => Err(e),
+                                };
+                                match down_res {
+                                    Ok(()) => {
+                                        let until =
+                                            state.bundle.clock.now() + Duration::from_millis(60);
+                                        state.bundle.clock.sleep_until(until);
+                                        // Invariante: soltar siempre el botón izquierdo.
+                                        let up_res =
+                                            state.bundle.input.mouse_up(MouseButton::Left);
+                                        match up_res {
+                                            Ok(()) => {
+                                                let _ = ui_tx.send(UiUpdate::Event(format!(
+                                                    "Clic de prueba enviado a ({wx}, {wy}) vía {}.",
+                                                    state.bundle.backend_name
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                let _ = ui_tx.send(UiUpdate::Error(format!(
+                                                    "Error al soltar clic de prueba ({wx}, {wy}) en {}: {err}",
+                                                    state.bundle.backend_name
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = state.bundle.input.mouse_up(MouseButton::Left);
+                                        let _ = ui_tx.send(UiUpdate::Error(format!(
+                                            "Error en clic de prueba ({wx}, {wy}) vía {}: {err}",
+                                            state.bundle.backend_name
+                                        )));
+                                    }
+                                }
+                                repaint_ctx.request_repaint();
+                            }
+                        }
                         Ok(WorkerCommand::Shutdown) => {
                             let _ = state.session.pause(state.bundle.input.as_mut());
                             should_exit = true;
@@ -407,15 +458,23 @@ fn spawn_worker(
                         && preview_buf.width > 0
                         && preview_buf.height > 0
                     {
-                        let (target_y, bar_y, track_top_y, track_bottom_y) =
-                            match analyze_frame(&preview_buf, &cfg.vision) {
+                        let obs = analyze_frame(&preview_buf, &cfg.vision);
+                        let (target_y, bar_y, track_top_y, track_bottom_y, blue_x, status_label) =
+                            match obs {
                                 FrameObservation::Active(det) => (
                                     Some(det.target_y),
                                     Some(det.bar_y),
                                     Some(det.track_top_y),
                                     Some(det.track_bottom_y),
+                                    Some(det.blue_x),
+                                    "ACTIVO",
                                 ),
-                                _ => (None, None, None, None),
+                                FrameObservation::Idle { blue_x, reason, .. } => {
+                                    (None, None, None, None, blue_x, reason.as_label())
+                                }
+                                FrameObservation::AntiMacro { .. } => {
+                                    (None, None, None, None, None, "ANTI-MACRO")
+                                }
                             };
                         let _ = ui_tx.send(UiUpdate::Preview(PreviewSnapshot {
                             image: bgra_to_color_image(&preview_buf),
@@ -423,6 +482,8 @@ fn spawn_worker(
                             bar_y,
                             track_top_y,
                             track_bottom_y,
+                            blue_x,
+                            status_label,
                             holding_click: state.session.is_holding_click(),
                             phase: state.session.phase(),
                             loop_dt_ms,
@@ -534,6 +595,8 @@ struct GpoApp {
     preview_bar_y: Option<f32>,
     preview_track_top: Option<u32>,
     preview_track_bottom: Option<u32>,
+    preview_blue_x: Option<u32>,
+    preview_status_label: &'static str,
 
     // Calibración
     picker: SnapshotPicker,
@@ -597,6 +660,8 @@ impl GpoApp {
             preview_bar_y: None,
             preview_track_top: None,
             preview_track_bottom: None,
+            preview_blue_x: None,
+            preview_status_label: "SIN AZUL",
             picker: SnapshotPicker::default(),
         }
     }
@@ -680,6 +745,8 @@ impl GpoApp {
                     self.preview_bar_y = prev.bar_y;
                     self.preview_track_top = prev.track_top_y;
                     self.preview_track_bottom = prev.track_bottom_y;
+                    self.preview_blue_x = prev.blue_x;
+                    self.preview_status_label = prev.status_label;
                     self.holding_click = prev.holding_click;
                     self.phase = prev.phase;
                     self.loop_dt_ms = prev.loop_dt_ms;
@@ -757,6 +824,13 @@ impl GpoApp {
             }
             if ui.button("🖥 Cambiar pantalla").clicked() {
                 self.change_screen();
+            }
+            if ui
+                .add_enabled(!self.running, egui::Button::new("🖱 Probar clic"))
+                .on_hover_text("Mueve al punto de agua y hace un clic izquierdo breve (60 ms).")
+                .clicked()
+            {
+                let _ = self.cmd_tx.send(WorkerCommand::TestClick);
             }
             if ui.button("✖ Salir").clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -857,9 +931,18 @@ impl GpoApp {
                         egui::Color32::WHITE,
                     );
 
+                    let w = self.preview_size[0].max(1) as f32;
                     let h = self.preview_size[1].max(1) as f32;
+                    let x_to_canvas = |px: f32| img_rect.min.x + (px / w) * img_rect.width();
                     let y_to_canvas = |py: f32| img_rect.min.y + (py / h) * img_rect.height();
 
+                    if let Some(blue_x) = self.preview_blue_x {
+                        let x = x_to_canvas(blue_x as f32);
+                        painter.line_segment(
+                            [egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)],
+                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0, 225, 255)),
+                        );
+                    }
                     if let Some(top) = self.preview_track_top {
                         let y = y_to_canvas(top as f32);
                         painter.line_segment(
@@ -902,6 +985,21 @@ impl GpoApp {
                         egui::FontId::monospace(12.0),
                         badge_col,
                     );
+                    let status_col = match self.preview_status_label {
+                        "ACTIVO" => egui::Color32::from_rgb(80, 255, 140),
+                        "SIN PISTA" | "SIN BLANCO" | "SIN BARRA" => {
+                            egui::Color32::from_rgb(255, 195, 70)
+                        }
+                        "ANTI-MACRO" => egui::Color32::from_rgb(255, 100, 90),
+                        _ => egui::Color32::from_rgb(190, 195, 205),
+                    };
+                    painter.text(
+                        egui::pos2(img_rect.max.x - 6.0, img_rect.min.y + 6.0),
+                        egui::Align2::RIGHT_TOP,
+                        self.preview_status_label,
+                        egui::FontId::monospace(11.0),
+                        status_col,
+                    );
                 } else {
                     painter.text(
                         container.center(),
@@ -912,9 +1010,11 @@ impl GpoApp {
                     );
                 }
                 ui.label(
-                    egui::RichText::new("Verde: objetivo blanco | Ámbar: barra gris | Gris: bordes de pista")
-                        .weak()
-                        .small(),
+                    egui::RichText::new(
+                        "Cian: blue_x | Verde: objetivo blanco | Ámbar: barra gris | Gris: bordes de pista",
+                    )
+                    .weak()
+                    .small(),
                 );
             });
         });
@@ -996,6 +1096,40 @@ impl GpoApp {
                     ui.end_row();
                     ui.label("gap_tolerance_mult:");
                     changed |= ui.add(egui::DragValue::new(&mut v.gap_tolerance_mult).speed(0.05).range(0.0..=10.0)).changed();
+                    ui.end_row();
+                    ui.label("blue.s_max:");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v.blue.s_max, 0.50..=1.00))
+                        .on_hover_text("Filtra el agua azul saturada; barra ~0.55–0.70, agua ~0.92–1.00.")
+                        .changed();
+                    ui.end_row();
+                    ui.label("white.s_max:");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v.white.s_max, 0.05..=0.50))
+                        .on_hover_text("Tolera tinte cian en el centro de la línea blanca objetivo.")
+                        .changed();
+                    ui.end_row();
+                    ui.label("max_border_px:");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v.max_border_px, 0..=32))
+                        .on_hover_text("Límite de px recortados arriba/abajo para no borrar la barra en el borde.")
+                        .changed();
+                    ui.end_row();
+                    ui.label("reeling_miss_frames:");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut v.reeling_miss_frames, 1..=30))
+                        .on_hover_text("Frames perdidos seguidos antes de salir de PESCANDO.")
+                        .changed();
+                    ui.end_row();
+                    ui.label("min_catch_duration_s:");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.timings.min_catch_duration_s)
+                                .speed(0.05)
+                                .range(0.0..=5.0),
+                        )
+                        .on_hover_text("Duración mínima en PESCANDO para contar captura.")
+                        .changed();
                     ui.end_row();
                 });
                 ui.add_space(6.0);
