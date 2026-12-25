@@ -423,13 +423,18 @@ fn spawn_worker(
                 loop_dt_ms = now.duration_since(last_tick).as_secs_f32() * 1000.0;
                 last_tick = now;
 
+                let mut force_preview = false;
                 if state.session.is_running() {
+                    let prev_phase = state.session.phase();
                     match state.session.step(
                         state.bundle.capture.as_mut(),
                         state.bundle.input.as_mut(),
                         state.bundle.clock.as_ref(),
                     ) {
                         Ok(outcome) => {
+                            if outcome.phase != prev_phase {
+                                force_preview = true;
+                            }
                             if !outcome.events.is_empty() {
                                 for ev in outcome.events {
                                     dispatch_session_event(&ev, &cfg, &ui_tx);
@@ -440,6 +445,7 @@ fn spawn_worker(
                         Err(err) => {
                             let msg = format!("Error en sesión (pausa segura activada): {err}");
                             let _ = state.session.pause(state.bundle.input.as_mut());
+                            force_preview = true;
                             let _ = ui_tx.send(UiUpdate::Error(msg.clone()));
                             repaint_ctx.request_repaint();
                             if cfg.webhook.enabled && !cfg.webhook.url.trim().is_empty() {
@@ -453,8 +459,9 @@ fn spawn_worker(
                     }
                 }
 
-                // 4) Actualizar vista previa de ROI limitada a ~12-15 Hz para no saturar la UI.
-                let preview_due = last_preview_sent.elapsed() >= Duration::from_millis(75);
+                // 4) Actualizar vista previa de ROI limitada a ~12-15 Hz (o al cambiar de fase).
+                let preview_due =
+                    force_preview || last_preview_sent.elapsed() >= Duration::from_millis(75);
                 if preview_due {
                     let info = state.bundle.capture.info();
                     let roi = cfg.roi.area.to_px(info.screen_w, info.screen_h);
@@ -951,7 +958,7 @@ impl GpoApp {
                         ui.label("Compras de cebo:");
                         ui.strong(self.stats.bait_purchases.to_string());
                         ui.end_row();
-                        ui.label("Frutas guardadas:");
+                        ui.label("Intentos guardar fruta:");
                         ui.strong(self.stats.fruit_stores.to_string());
                         ui.end_row();
                         ui.label("Recuperaciones anti-macro:");
@@ -1468,6 +1475,15 @@ impl eframe::App for GpoApp {
                     }
                 });
             });
+
+            // Evita mostrar simultáneamente "Configuración guardada" y "Cambios sin guardar".
+            if self.dirty_config {
+                if let Some((msg, false)) = &self.status_banner {
+                    if msg.starts_with("Configuración guardada") {
+                        self.status_banner = None;
+                    }
+                }
+            }
 
             if let Some((msg, is_err)) = self.status_banner.clone() {
                 ui.separator();

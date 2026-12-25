@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::controller::{PdController, PdParams};
 use crate::frame::FrameBuffer;
-use crate::vision::{analyze_frame, FrameObservation};
+use crate::vision::{analyze_frame, FrameObservation, RejectReason};
 use crate::{
     duration_from_secs_clamped, CaptureBackend, CaptureError, Clock, InputBackend, InputError, Key,
     MouseButton,
@@ -107,6 +107,10 @@ impl From<InputError> for MacroError {
 /// Evita falsas capturas si PipeWire, Roblox o el compositor se congelan brevemente (~83 ms).
 const MIN_REELING_MISS_DURATION: Duration = Duration::from_millis(350);
 
+/// Frames `Active` consecutivos requeridos en `WaitingBite` antes de entrar en `Reeling`.
+/// Filtra destellos cian de un solo frame (caña/avatar) al lanzar.
+const BITE_CONFIRM_REQUIRED: u32 = 2;
+
 /// Sesión de pesca autocontenida con buffer reutilizable y liberación segura de clic.
 pub struct FishingSession {
     cfg: Config,
@@ -118,6 +122,7 @@ pub struct FishingSession {
     has_focused_roblox: bool,
     bait_loop_counter: u32,
     catches_since_fruit_store: u32,
+    bite_confirm_frames: u32,
     wait_started_at: Option<Instant>,
     post_fish_deadline: Option<Instant>,
     reeling_started_at: Option<Instant>,
@@ -146,6 +151,7 @@ impl FishingSession {
             has_focused_roblox: false,
             bait_loop_counter: 0,
             catches_since_fruit_store: 0,
+            bite_confirm_frames: 0,
             wait_started_at: None,
             post_fish_deadline: None,
             reeling_started_at: None,
@@ -166,6 +172,7 @@ impl FishingSession {
         self.running = true;
         self.has_focused_roblox = false;
         self.catches_since_fruit_store = 0;
+        self.bite_confirm_frames = 0;
         self.wait_started_at = None;
         self.post_fish_deadline = None;
         self.reeling_started_at = None;
@@ -182,6 +189,7 @@ impl FishingSession {
         self.running = false;
         self.phase = MacroPhase::Idle;
         self.pd.reset();
+        self.bite_confirm_frames = 0;
         self.wait_started_at = None;
         self.post_fish_deadline = None;
         self.reeling_started_at = None;
@@ -363,22 +371,28 @@ impl FishingSession {
                 match obs {
                     FrameObservation::AntiMacro { .. } if self.cfg.automation.anti_macro_enabled => {
                         self.safe_release(inp)?;
+                        self.bite_confirm_frames = 0;
                         self.stats.anti_macro_recoveries += 1;
                         events.push(SessionEvent::AntiMacroTriggered);
                         self.transition(MacroPhase::AntiMacroRecovery, &mut events);
                     }
                     FrameObservation::Active(det) => {
+                        self.bite_confirm_frames = self.bite_confirm_frames.saturating_add(1);
                         self.last_target_y = Some(det.target_y);
                         self.last_bar_y = Some(det.bar_y);
-                        self.pd.reset();
-                        self.reeling_miss_frames = 0;
-                        self.reeling_miss_since = None;
-                        self.reeling_started_at = Some(now);
-                        self.last_reel_time = Some(now);
-                        self.last_input_resend = Some(now);
-                        self.transition(MacroPhase::Reeling, &mut events);
+                        if self.bite_confirm_frames >= BITE_CONFIRM_REQUIRED {
+                            self.bite_confirm_frames = 0;
+                            self.pd.reset();
+                            self.reeling_miss_frames = 0;
+                            self.reeling_miss_since = None;
+                            self.reeling_started_at = Some(now);
+                            self.last_reel_time = Some(now);
+                            self.last_input_resend = Some(now);
+                            self.transition(MacroPhase::Reeling, &mut events);
+                        }
                     }
                     _ => {
+                        self.bite_confirm_frames = 0;
                         self.sleep_secs(clk, self.cfg.timings.scan_loop_delay_s);
                     }
                 }
@@ -434,9 +448,12 @@ impl FishingSession {
                         events.push(SessionEvent::AntiMacroTriggered);
                         self.transition(MacroPhase::AntiMacroRecovery, &mut events);
                     }
-                    _ => {
-                        // Antirrebote dual: exigir tanto `reeling_miss_frames` consecutivos como
-                        // `MIN_REELING_MISS_DURATION` (350 ms) real para sobrevivir micro-congelamientos.
+                    FrameObservation::Idle {
+                        reason: RejectReason::NoBlue,
+                        ..
+                    } => {
+                        // Solo salir de `Reeling` cuando la barra azul realmente desaparece,
+                        // exigiendo además `reeling_miss_frames` y `MIN_REELING_MISS_DURATION`.
                         let miss_since = *self.reeling_miss_since.get_or_insert(now);
                         self.reeling_miss_frames = self.reeling_miss_frames.saturating_add(1);
                         let miss_elapsed = now.saturating_duration_since(miss_since);
@@ -465,6 +482,16 @@ impl FishingSession {
                                 Some(now + duration_from_secs_clamped(self.cfg.timings.post_fish_delay_s));
                             self.transition(MacroPhase::PostFishDelay, &mut events);
                         }
+                    }
+                    FrameObservation::Idle {
+                        reason: RejectReason::NoWhite | RejectReason::NoBar | RejectReason::NoTrack,
+                        ..
+                    }
+                    | FrameObservation::AntiMacro { .. } => {
+                        // La barra azul sigue presente (p.ej. texto amarillo `HOLD CLICK` tapando
+                        // la línea blanca): NO abortar ni contar captura falsa; mantener estado previo.
+                        self.reeling_miss_frames = 0;
+                        self.reeling_miss_since = None;
                     }
                 }
             }
@@ -637,6 +664,7 @@ mod tests {
     enum MockFrame {
         Idle,
         Black,
+        ActiveNoWhite,
         Active { target_y: u32, bar_y: u32 },
     }
 
@@ -654,6 +682,26 @@ mod tests {
             for y in 0..h {
                 for x in 0..w {
                     out.set_rgba(x, y, bg.0, bg.1, bg.2, 255);
+                }
+            }
+            if let MockFrame::ActiveNoWhite = self.mode {
+                for y in 10..=189 {
+                    out.set_rgba(35, y, 25, 25, 25, 255);
+                    out.set_rgba(45, y, 25, 25, 25, 255);
+                    for x in 38..=42 {
+                        out.set_rgba(x, y, 85, 170, 255, 255);
+                    }
+                }
+                for x in 36..=44 {
+                    for y in 10..14 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
+                    for y in 185..189 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
+                    for y in 110..120 {
+                        out.set_rgba(x, y, 25, 25, 25, 255);
+                    }
                 }
             }
             if let MockFrame::Active { target_y, bar_y } = self.mode {
@@ -800,11 +848,13 @@ mod tests {
         assert!(inp.taps.contains(&Key::Space));
         assert_eq!(session.stats().anti_afk_actions, 1);
 
-        // WaitingBite: detecta minijuego -> Reeling
+        // WaitingBite: exige 2 frames Active consecutivos -> Reeling
         cap.mode = MockFrame::Active {
             target_y: 60,
             bar_y: 120,
         };
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::WaitingBite);
         let out = session.step(&mut cap, &mut inp, &clk).unwrap();
         assert_eq!(out.phase, MacroPhase::Reeling);
 
@@ -865,7 +915,8 @@ mod tests {
         session.start();
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Active
 
         // 4 frames Idle consecutivos no deben sacar al macro de Reeling.
@@ -910,7 +961,8 @@ mod tests {
         session.start();
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
 
         // Se pierde tras >= 350 ms pero en < 0.50s de duración total de Reeling.
         cap.mode = MockFrame::Idle;
@@ -940,7 +992,8 @@ mod tests {
         session.start();
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Reeling -> holding
         assert!(session.is_holding_click());
 
@@ -978,7 +1031,8 @@ mod tests {
                 target_y: 60,
                 bar_y: 120,
             };
-            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // WaitingBite -> Reeling
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // WaitingBite (1/2)
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // WaitingBite -> Reeling (2/2)
             cap.mode = MockFrame::Idle;
             clk.advance(0.0);
             let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // marca miss_since
@@ -1001,7 +1055,8 @@ mod tests {
             target_y: 60,
             bar_y: 120,
         };
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
         cap.mode = MockFrame::Idle;
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // marca miss_since
         clk.advance(0.40);
@@ -1029,7 +1084,8 @@ mod tests {
         session.start();
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Active
 
         // 5 frames Idle repartidos en 100 ms (< 350 ms) NO deben salir de Reeling.
@@ -1065,7 +1121,8 @@ mod tests {
         session.start();
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
-        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
 
         cap.mode = MockFrame::Idle;
         let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // marca miss_since
@@ -1086,5 +1143,78 @@ mod tests {
         clk.advance(0.02);
         let done = session.step(&mut cap, &mut inp, &clk).unwrap();
         assert_eq!(done.phase, MacroPhase::PreCast);
+    }
+
+    #[test]
+    fn waiting_bite_requires_two_consecutive_active_frames() {
+        let cfg = fast_config();
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Idle,
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+
+        // 1 frame Active seguido de Idle no debe disparar Reeling.
+        cap.mode = MockFrame::Active {
+            target_y: 60,
+            bar_y: 120,
+        };
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::WaitingBite);
+        cap.mode = MockFrame::Idle;
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(out.phase, MacroPhase::WaitingBite);
+
+        // 2 frames Active consecutivos sí entran en Reeling.
+        cap.mode = MockFrame::Active {
+            target_y: 60,
+            bar_y: 120,
+        };
+        assert_eq!(
+            session.step(&mut cap, &mut inp, &clk).unwrap().phase,
+            MacroPhase::WaitingBite
+        );
+        assert_eq!(
+            session.step(&mut cap, &mut inp, &clk).unwrap().phase,
+            MacroPhase::Reeling
+        );
+    }
+
+    #[test]
+    fn reeling_does_not_abort_when_blue_bar_present_but_white_hidden() {
+        let mut cfg = fast_config();
+        cfg.vision.reeling_miss_frames = 3;
+        cfg.timings.min_catch_duration_s = 0.0;
+
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Active {
+                target_y: 60,
+                bar_y: 120,
+            },
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting (1/2)
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling (2/2)
+
+        // 10 frames SIN BLANCO repartidos en 600 ms con la barra azul todavía visible:
+        // NO debe abortar ni registrar capturas falsas.
+        cap.mode = MockFrame::ActiveNoWhite;
+        for _ in 0..10 {
+            clk.advance(0.06);
+            let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+            assert_eq!(out.phase, MacroPhase::Reeling);
+        }
+        assert_eq!(session.stats().catches, 0);
     }
 }
