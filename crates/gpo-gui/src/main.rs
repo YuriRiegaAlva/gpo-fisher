@@ -13,7 +13,7 @@
 //!   `WorkerCommand` (UI -> worker) y `UiUpdate` (worker -> UI).
 //!
 //! **Estructuras principales:** `WorkerCommand`, `UiUpdate`, `StatusSnapshot`,
-//! `PreviewSnapshot`, `ReleaseGuard`, `GpoApp`.
+//! `PreviewSnapshot`, `WorkerState`, `GpoApp`.
 
 mod picker;
 mod webhook;
@@ -29,8 +29,10 @@ use gpo_core::config::Config;
 use gpo_core::frame::{FrameBuffer, HsvRange};
 use gpo_core::state::{FishingSession, MacroPhase, SessionEvent, SessionStats};
 use gpo_core::vision::{analyze_frame, FrameObservation};
-use gpo_core::{HotkeyAction, InputBackend};
-use gpo_platform::{check_platform_permissions, create_mock_backends, create_platform_backends};
+use gpo_core::HotkeyAction;
+use gpo_platform::{
+    check_platform_permissions, create_mock_backends, create_platform_backends, PlatformBundle,
+};
 
 use picker::{PickerAction, SnapshotPicker};
 
@@ -39,6 +41,7 @@ enum WorkerCommand {
     Start,
     Pause,
     ReloadConfig(Box<Config>),
+    ResetBackend(Box<Config>),
     CaptureSnapshot,
     Shutdown,
 }
@@ -51,6 +54,8 @@ struct StatusSnapshot {
     holding_click: bool,
     loop_dt_ms: f32,
     backend_name: &'static str,
+    screen_w: u32,
+    screen_h: u32,
 }
 
 /// Frame recortado de la ROI con resultados de detección para vista previa en vivo.
@@ -76,16 +81,16 @@ enum UiUpdate {
     PermissionWarnings(Vec<String>),
 }
 
-/// Guardia RAII que garantiza `session.safe_release()` al salir de alcance,
-/// incluyendo cierres abruptos o retornos tempranos.
-struct ReleaseGuard<'a> {
-    session: &'a mut FishingSession,
-    input: &'a mut dyn InputBackend,
+/// Estado propietario del worker que garantiza `session.safe_release()` al hacer `Drop`
+/// y permite reemplazar el backend en caliente (`ResetBackend`) sin reiniciar la GUI.
+struct WorkerState {
+    bundle: gpo_platform::PlatformBundle,
+    session: FishingSession,
 }
 
-impl Drop for ReleaseGuard<'_> {
+impl Drop for WorkerState {
     fn drop(&mut self) {
-        let _ = self.session.safe_release(self.input);
+        let _ = self.session.safe_release(self.bundle.input.as_mut());
     }
 }
 
@@ -176,6 +181,40 @@ fn phase_label(phase: MacroPhase) -> (&'static str, egui::Color32) {
     }
 }
 
+/// Inicializa el bundle de plataforma (o mock en `--dry-run`), reporta permisos
+/// y emite `wayland_restore_token` si el portal entregó uno nuevo.
+fn init_bundle(cfg: &Config, dry_run: bool, ui_tx: &Sender<UiUpdate>) -> PlatformBundle {
+    let mut bundle = if dry_run {
+        let mut mock = create_mock_backends(1920, 1080);
+        mock.warnings
+            .push("Modo simulación (--dry-run): captura y entrada simuladas.".to_string());
+        mock
+    } else {
+        match create_platform_backends(cfg) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = ui_tx.send(UiUpdate::Error(format!(
+                    "No se pudo inicializar el backend nativo ({}). Usando modo simulación.",
+                    err.0
+                )));
+                create_mock_backends(1920, 1080)
+            }
+        }
+    };
+
+    let mut perm_warnings = check_platform_permissions();
+    perm_warnings.append(&mut bundle.warnings);
+    let _ = ui_tx.send(UiUpdate::PermissionWarnings(perm_warnings));
+
+    if let Some(token) = bundle.restore_token.take() {
+        if !token.is_empty() && token != cfg.platform.wayland_restore_token {
+            let _ = ui_tx.send(UiUpdate::RestoreToken(token));
+        }
+    }
+
+    bundle
+}
+
 /// Lanza el hilo dedicado `FishingWorker` con pacing preciso a `cfg.controller.target_hz`.
 fn spawn_worker(
     initial_cfg: Config,
@@ -187,66 +226,39 @@ fn spawn_worker(
     std::thread::Builder::new()
         .name("gpo-fishing-worker".to_string())
         .spawn(move || {
-            let mut bundle = if dry_run {
-                let mut mock = create_mock_backends(1920, 1080);
-                mock.warnings
-                    .push("Modo simulación (--dry-run): captura y entrada simuladas.".to_string());
-                mock
-            } else {
-                match create_platform_backends(&initial_cfg) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = ui_tx.send(UiUpdate::Error(format!(
-                            "No se pudo inicializar el backend nativo ({}). Usando modo simulación.",
-                            err.0
-                        )));
-                        create_mock_backends(1920, 1080)
-                    }
-                }
-            };
-
-            let mut perm_warnings = check_platform_permissions();
-            perm_warnings.append(&mut bundle.warnings);
-            let _ = ui_tx.send(UiUpdate::PermissionWarnings(perm_warnings));
-
-            if let Some(token) = bundle.restore_token.take() {
-                if !token.is_empty() && token != initial_cfg.platform.wayland_restore_token {
-                    let _ = ui_tx.send(UiUpdate::RestoreToken(token));
-                }
-            }
-
-            let backend_name = bundle.backend_name;
+            let bundle = init_bundle(&initial_cfg, dry_run, &ui_tx);
             let mut cfg = initial_cfg;
-            let mut session = FishingSession::new(cfg.clone());
-            let guard = ReleaseGuard {
-                session: &mut session,
-                input: bundle.input.as_mut(),
+            let mut state = WorkerState {
+                session: FishingSession::new(cfg.clone()),
+                bundle,
             };
 
             let mut snapshot_buf = FrameBuffer::new_empty();
             let mut preview_buf = FrameBuffer::new_empty();
             let mut last_preview_sent = Instant::now() - Duration::from_secs(1);
             let mut last_status_sent = Instant::now() - Duration::from_secs(1);
-            let mut last_tick = bundle.clock.now();
+            let mut last_tick = state.bundle.clock.now();
             let mut loop_dt_ms;
             let mut should_exit = false;
 
+            let info0 = state.bundle.capture.info();
             let _ = ui_tx.send(UiUpdate::Event(format!(
-                "Worker iniciado con backend: {backend_name}"
+                "Worker iniciado con backend: {} ({}×{})",
+                state.bundle.backend_name, info0.screen_w, info0.screen_h
             )));
 
             while !should_exit {
-                let tick_start = bundle.clock.now();
+                let tick_start = state.bundle.clock.now();
 
                 // 1) Procesar comandos procedentes de la UI.
                 loop {
                     match cmd_rx.try_recv() {
                         Ok(WorkerCommand::Start) => {
-                            guard.session.start();
+                            state.session.start();
                             let _ = ui_tx.send(UiUpdate::Event("Sesión iniciada.".to_string()));
                         }
                         Ok(WorkerCommand::Pause) => {
-                            if let Err(err) = guard.session.pause(guard.input) {
+                            if let Err(err) = state.session.pause(state.bundle.input.as_mut()) {
                                 let _ = ui_tx.send(UiUpdate::Error(format!(
                                     "Error al pausar/liberar clic: {err}"
                                 )));
@@ -256,12 +268,32 @@ fn spawn_worker(
                         }
                         Ok(WorkerCommand::ReloadConfig(new_cfg)) => {
                             cfg = *new_cfg;
-                            guard.session.update_config(cfg.clone());
+                            state.session.update_config(cfg.clone());
                             let _ =
                                 ui_tx.send(UiUpdate::Event("Configuración recargada.".to_string()));
                         }
+                        Ok(WorkerCommand::ResetBackend(new_cfg)) => {
+                            // Invariante: liberar clic izquierdo y detener el backend previo
+                            // (incluido el hilo PipeWire en Wayland) antes de reabrir el portal.
+                            let _ = state.session.pause(state.bundle.input.as_mut());
+                            cfg = *new_cfg;
+                            // Reemplazar primero con un mock ligero libera el bundle anterior
+                            // antes de abrir el nuevo portal/stream PipeWire.
+                            state.bundle = create_mock_backends(1920, 1080);
+                            state.bundle = init_bundle(&cfg, dry_run, &ui_tx);
+                            state.session = FishingSession::new(cfg.clone());
+                            let info = state.bundle.capture.info();
+                            last_tick = state.bundle.clock.now();
+                            last_preview_sent = Instant::now() - Duration::from_secs(1);
+                            last_status_sent = Instant::now() - Duration::from_secs(1);
+                            let _ = ui_tx.send(UiUpdate::Event(format!(
+                                "Backend reinicializado: {} ({}×{}).",
+                                state.bundle.backend_name, info.screen_w, info.screen_h
+                            )));
+                            repaint_ctx.request_repaint();
+                        }
                         Ok(WorkerCommand::CaptureSnapshot) => {
-                            match bundle.capture.capture_full(&mut snapshot_buf) {
+                            match state.bundle.capture.capture_full(&mut snapshot_buf) {
                                 Ok(()) => {
                                     let img = bgra_to_color_image(&snapshot_buf);
                                     let _ = ui_tx.send(UiUpdate::Snapshot(img));
@@ -279,13 +311,13 @@ fn spawn_worker(
                             }
                         }
                         Ok(WorkerCommand::Shutdown) => {
-                            let _ = guard.session.pause(guard.input);
+                            let _ = state.session.pause(state.bundle.input.as_mut());
                             should_exit = true;
                             break;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            let _ = guard.session.pause(guard.input);
+                            let _ = state.session.pause(state.bundle.input.as_mut());
                             should_exit = true;
                             break;
                         }
@@ -297,23 +329,23 @@ fn spawn_worker(
                 }
 
                 // 2) Sondear atajos globales (`F1` / `F2` / `F3`).
-                while let Some(action) = bundle.hotkeys.poll_action() {
+                while let Some(action) = state.bundle.hotkeys.poll_action() {
                     match action {
                         HotkeyAction::ToggleRun => {
-                            if guard.session.is_running() {
-                                let _ = guard.session.pause(guard.input);
+                            if state.session.is_running() {
+                                let _ = state.session.pause(state.bundle.input.as_mut());
                                 let _ = ui_tx.send(UiUpdate::Event(
                                     "Pausado por atajo global.".to_string(),
                                 ));
                             } else {
-                                guard.session.start();
+                                state.session.start();
                                 let _ = ui_tx.send(UiUpdate::Event(
                                     "Iniciado por atajo global.".to_string(),
                                 ));
                             }
                         }
                         HotkeyAction::CaptureSnapshot => {
-                            if bundle.capture.capture_full(&mut snapshot_buf).is_ok() {
+                            if state.bundle.capture.capture_full(&mut snapshot_buf).is_ok() {
                                 let _ = ui_tx.send(UiUpdate::Snapshot(bgra_to_color_image(
                                     &snapshot_buf,
                                 )));
@@ -321,7 +353,7 @@ fn spawn_worker(
                             }
                         }
                         HotkeyAction::Exit => {
-                            let _ = guard.session.pause(guard.input);
+                            let _ = state.session.pause(state.bundle.input.as_mut());
                             let _ = ui_tx.send(UiUpdate::Event(
                                 "Salida solicitada por atajo global.".to_string(),
                             ));
@@ -336,15 +368,16 @@ fn spawn_worker(
                 }
 
                 // 3) Ejecutar un tick de la máquina de estados si está activa.
-                let now = bundle.clock.now();
+                let now = state.bundle.clock.now();
                 loop_dt_ms = now.duration_since(last_tick).as_secs_f32() * 1000.0;
                 last_tick = now;
 
-                if guard.session.is_running() {
-                    match guard
-                        .session
-                        .step(bundle.capture.as_mut(), guard.input, bundle.clock.as_ref())
-                    {
+                if state.session.is_running() {
+                    match state.session.step(
+                        state.bundle.capture.as_mut(),
+                        state.bundle.input.as_mut(),
+                        state.bundle.clock.as_ref(),
+                    ) {
                         Ok(outcome) => {
                             for ev in outcome.events {
                                 dispatch_session_event(&ev, &cfg, &ui_tx);
@@ -352,7 +385,7 @@ fn spawn_worker(
                         }
                         Err(err) => {
                             let msg = format!("Error en sesión (pausa segura activada): {err}");
-                            let _ = guard.session.pause(guard.input);
+                            let _ = state.session.pause(state.bundle.input.as_mut());
                             let _ = ui_tx.send(UiUpdate::Error(msg.clone()));
                             if cfg.webhook.enabled && !cfg.webhook.url.trim().is_empty() {
                                 let _ = webhook::send_async(
@@ -368,9 +401,9 @@ fn spawn_worker(
                 // 4) Actualizar vista previa de ROI limitada a ~12-15 Hz para no saturar la UI.
                 let preview_due = last_preview_sent.elapsed() >= Duration::from_millis(75);
                 if preview_due {
-                    let info = bundle.capture.info();
+                    let info = state.bundle.capture.info();
                     let roi = cfg.roi.area.to_px(info.screen_w, info.screen_h);
-                    if bundle.capture.capture_roi(roi, &mut preview_buf).is_ok()
+                    if state.bundle.capture.capture_roi(roi, &mut preview_buf).is_ok()
                         && preview_buf.width > 0
                         && preview_buf.height > 0
                     {
@@ -390,8 +423,8 @@ fn spawn_worker(
                             bar_y,
                             track_top_y,
                             track_bottom_y,
-                            holding_click: guard.session.is_holding_click(),
-                            phase: guard.session.phase(),
+                            holding_click: state.session.is_holding_click(),
+                            phase: state.session.phase(),
                             loop_dt_ms,
                         }));
                         last_preview_sent = Instant::now();
@@ -401,30 +434,33 @@ fn spawn_worker(
 
                 // 5) Enviar métricas periódicas a la UI (~10 Hz).
                 if last_status_sent.elapsed() >= Duration::from_millis(100) {
+                    let info = state.bundle.capture.info();
                     let _ = ui_tx.send(UiUpdate::Status(StatusSnapshot {
-                        running: guard.session.is_running(),
-                        phase: guard.session.phase(),
-                        stats: guard.session.stats().clone(),
-                        holding_click: guard.session.is_holding_click(),
+                        running: state.session.is_running(),
+                        phase: state.session.phase(),
+                        stats: state.session.stats().clone(),
+                        holding_click: state.session.is_holding_click(),
                         loop_dt_ms,
-                        backend_name,
+                        backend_name: state.bundle.backend_name,
+                        screen_w: info.screen_w,
+                        screen_h: info.screen_h,
                     }));
                     last_status_sent = Instant::now();
                     repaint_ctx.request_repaint();
                 }
 
                 // 6) Pacing del bucle objetivo (`target_hz`).
-                let hz = if guard.session.is_running() {
+                let hz = if state.session.is_running() {
                     cfg.controller.target_hz.clamp(10, 240)
                 } else {
                     15
                 };
                 let period = Duration::from_secs_f32(1.0 / hz as f32);
                 let next_tick = tick_start + period;
-                bundle.clock.sleep_until(next_tick);
+                state.bundle.clock.sleep_until(next_tick);
             }
 
-            // `guard` libera el clic izquierdo automáticamente al hacer Drop.
+            // `state` libera el clic izquierdo automáticamente al hacer Drop.
         })
         .expect("No se pudo iniciar el hilo FishingWorker")
 }
@@ -486,6 +522,8 @@ struct GpoApp {
     holding_click: bool,
     loop_dt_ms: f32,
     backend_name: &'static str,
+    screen_w: u32,
+    screen_h: u32,
     permission_warnings: Vec<String>,
     logs: VecDeque<String>,
 
@@ -549,6 +587,8 @@ impl GpoApp {
             holding_click: false,
             loop_dt_ms: 0.0,
             backend_name: if dry_run { "mock" } else { "iniciando..." },
+            screen_w: 0,
+            screen_h: 0,
             permission_warnings: Vec::new(),
             logs: VecDeque::with_capacity(200),
             preview_tex: None,
@@ -621,6 +661,8 @@ impl GpoApp {
                     self.holding_click = st.holding_click;
                     self.loop_dt_ms = st.loop_dt_ms;
                     self.backend_name = st.backend_name;
+                    self.screen_w = st.screen_w;
+                    self.screen_h = st.screen_h;
                 }
                 UiUpdate::Preview(prev) => {
                     self.preview_size = prev.image.size;
@@ -666,6 +708,36 @@ impl GpoApp {
         }
     }
 
+    /// Limpia `wayland_restore_token`, guarda `config.ini` y reinicia el backend
+    /// en caliente para volver a elegir pantalla sin cerrar la aplicación.
+    fn change_screen(&mut self) {
+        self.cfg.platform.wayland_restore_token.clear();
+        self.save_config(true);
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::ResetBackend(Box::new(self.cfg.clone())));
+        self.status_banner = Some((
+            "Reiniciando captura de pantalla. En Wayland elige el monitor en el diálogo del sistema."
+                .to_string(),
+            false,
+        ));
+        self.push_log("Token de pantalla limpiado; reinicializando backend.".to_string());
+    }
+
+    /// Guarda `monitor_index` en `config.ini` y reinicia el backend para aplicarlo.
+    fn apply_monitor_index(&mut self) {
+        let idx = self.cfg.platform.monitor_index;
+        self.save_config(true);
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::ResetBackend(Box::new(self.cfg.clone())));
+        self.status_banner = Some((
+            format!("Monitor índice {idx} aplicado; reinicializando backend."),
+            false,
+        ));
+        self.push_log(format!("Monitor cambiado a índice {idx}."));
+    }
+
     fn show_control_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let (phase_text, phase_color) = phase_label(self.phase);
 
@@ -682,6 +754,9 @@ impl GpoApp {
                 .clicked()
             {
                 let _ = self.cmd_tx.send(WorkerCommand::Pause);
+            }
+            if ui.button("🖥 Cambiar pantalla").clicked() {
+                self.change_screen();
             }
             if ui.button("✖ Salir").clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1005,11 +1080,43 @@ impl GpoApp {
                 ui.heading("Backend y permisos del sistema operativo");
                 ui.horizontal(|ui| {
                     ui.label("Backend activo:");
-                    ui.strong(self.backend_name);
+                    if self.screen_w > 0 && self.screen_h > 0 {
+                        ui.strong(format!(
+                            "{} ({}×{})",
+                            self.backend_name, self.screen_w, self.screen_h
+                        ));
+                    } else {
+                        ui.strong(self.backend_name);
+                    }
                     if self.dry_run {
                         ui.label(egui::RichText::new("(--dry-run)").color(egui::Color32::YELLOW));
                     }
                 });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Monitor (índice):");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.platform.monitor_index)
+                                .range(0..=15),
+                        )
+                        .changed();
+                    if ui.button("Aplicar monitor").clicked() {
+                        self.apply_monitor_index();
+                    }
+                    if ui.button("Cambiar pantalla").clicked() {
+                        self.change_screen();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "En GNOME Wayland la pantalla se elige en el diálogo del sistema; usa \
+                         'Cambiar pantalla' para volver a elegir. En X11/macOS/Windows usa el \
+                         índice de monitor (0, 1, ...).",
+                    )
+                    .weak()
+                    .small(),
+                );
                 if self.permission_warnings.is_empty() {
                     ui.label(
                         egui::RichText::new("No se detectaron advertencias de permisos.")

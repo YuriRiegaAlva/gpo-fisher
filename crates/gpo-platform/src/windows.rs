@@ -23,11 +23,11 @@ use gpo_core::{
     CaptureBackend, CaptureError, Clock, HotkeyAction, HotkeyBackend, InputBackend, InputError,
     Key, MouseButton,
 };
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, SRCCOPY,
 };
 use windows_sys::Win32::Media::Multimedia::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::UI::HiDpi::{
@@ -64,8 +64,11 @@ fn ensure_per_monitor_dpi_v2() {
 /// Construye el bundle completo para Windows.
 pub fn create_backends(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
     ensure_per_monitor_dpi_v2();
-    let capture = GdiCapture::new()?;
-    let input = Win32Input;
+    let (capture, warnings) = GdiCapture::new(cfg.platform.monitor_index)?;
+    let input = Win32Input {
+        origin_x: capture.origin_x,
+        origin_y: capture.origin_y,
+    };
     let hotkeys = Win32Hotkeys::new(cfg);
     let clock = Win32Clock::new();
 
@@ -75,9 +78,57 @@ pub fn create_backends(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
         hotkeys: Box::new(hotkeys),
         clock: Box::new(clock),
         backend_name: "windows-gdi-sendinput",
-        warnings: Vec::new(),
+        warnings,
         restore_token: None,
     })
+}
+
+/// Enumera monitores mediante `EnumDisplayMonitors` y devuelve `(origin_x, origin_y, w, h)`.
+fn select_win32_monitor(monitor_index: u32) -> ((i32, i32, u32, u32), Option<String>) {
+    unsafe extern "system" fn enum_monitor_cb(
+        _hmon: HMONITOR,
+        _hdc: HDC,
+        rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        if !rect.is_null() {
+            let list = &mut *(lparam as *mut Vec<(i32, i32, u32, u32)>);
+            let r = &*rect;
+            let w = (r.right - r.left).max(1) as u32;
+            let h = (r.bottom - r.top).max(1) as u32;
+            list.push((r.left, r.top, w, h));
+        }
+        1
+    }
+
+    let mut monitors: Vec<(i32, i32, u32, u32)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null_mut(),
+            Some(enum_monitor_cb),
+            (&mut monitors as *mut Vec<(i32, i32, u32, u32)>) as LPARAM,
+        );
+    }
+
+    if monitors.is_empty() {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(1) as u32 };
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(1) as u32 };
+        return ((0, 0, w, h), None);
+    }
+
+    let idx = monitor_index as usize;
+    if idx < monitors.len() {
+        (monitors[idx], None)
+    } else {
+        (
+            monitors[0],
+            Some(format!(
+                "monitor_index={monitor_index} fuera de rango ({} monitor(es)); usando monitor 0.",
+                monitors.len()
+            )),
+        )
+    }
 }
 
 /// Guardia RAII para elevar la resolución del temporizador de Windows a 1 ms.
@@ -138,6 +189,8 @@ struct GdiCapture {
     old_obj: HGDIOBJ,
     dib_w: u32,
     dib_h: u32,
+    origin_x: i32,
+    origin_y: i32,
     info: CaptureInfo,
 }
 
@@ -145,9 +198,12 @@ struct GdiCapture {
 unsafe impl Send for GdiCapture {}
 
 impl GdiCapture {
-    fn new() -> Result<Self, PlatformError> {
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(1) as u32 };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(1) as u32 };
+    fn new(monitor_index: u32) -> Result<(Self, Vec<String>), PlatformError> {
+        let ((origin_x, origin_y, screen_w, screen_h), warn) = select_win32_monitor(monitor_index);
+        let mut warnings = Vec::new();
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
         let screen_dc = unsafe { GetDC(null_mut()) };
         if screen_dc.is_null() {
             return Err(PlatformError("GetDC(NULL) devolvió nulo.".to_string()));
@@ -162,18 +218,23 @@ impl GdiCapture {
             ));
         }
 
-        Ok(Self {
-            mem_dc,
-            bitmap: null_mut(),
-            old_obj: null_mut(),
-            dib_w: 0,
-            dib_h: 0,
-            info: CaptureInfo {
-                screen_w,
-                screen_h,
-                scale_factor: 1.0,
+        Ok((
+            Self {
+                mem_dc,
+                bitmap: null_mut(),
+                old_obj: null_mut(),
+                dib_w: 0,
+                dib_h: 0,
+                origin_x,
+                origin_y,
+                info: CaptureInfo {
+                    screen_w,
+                    screen_h,
+                    scale_factor: 1.0,
+                },
             },
-        })
+            warnings,
+        ))
     }
 
     fn ensure_dib(&mut self, w: u32, h: u32) -> Result<(), CaptureError> {
@@ -260,8 +321,8 @@ impl CaptureBackend for GdiCapture {
                 roi.w as i32,
                 roi.h as i32,
                 screen_dc,
-                roi.x,
-                roi.y,
+                self.origin_x.saturating_add(roi.x),
+                self.origin_y.saturating_add(roi.y),
                 SRCCOPY,
             )
         };
@@ -329,7 +390,10 @@ impl CaptureBackend for GdiCapture {
 }
 
 /// Entrada externa en Windows mediante `SendInput` (sin hooks ni inyección).
-struct Win32Input;
+struct Win32Input {
+    origin_x: i32,
+    origin_y: i32,
+}
 
 impl Win32Input {
     fn send_inputs(inputs: &[INPUT]) -> Result<(), InputError> {
@@ -385,14 +449,19 @@ impl Win32Input {
 
 impl InputBackend for Win32Input {
     fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), InputError> {
-        // Normalizar al espacio virtual [0..=65535] requerido por `MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`.
+        // Desplazar por el origen del monitor seleccionado y normalizar al espacio virtual
+        // [0..=65535] requerido por `MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`.
+        let abs_x = self.origin_x.saturating_add(x);
+        let abs_y = self.origin_y.saturating_add(y);
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2) };
         let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2) };
 
-        let nx = (((x - vx) as f64 / (vw - 1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let ny = (((y - vy) as f64 / (vh - 1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let nx =
+            (((abs_x - vx) as f64 / (vw - 1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let ny =
+            (((abs_y - vy) as f64 / (vh - 1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
 
         // Segundo evento relativo mínimo `(0, 1)` para que clientes como Roblox detecten hover.
         let abs_move = INPUT {

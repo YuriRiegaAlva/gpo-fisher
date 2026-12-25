@@ -129,9 +129,11 @@ pub struct HotkeysConfig {
     pub exit: String,
 }
 
-/// Opciones específicas de plataforma (por ejemplo, token persistente de Wayland).
+/// Opciones específicas de plataforma (por ejemplo, monitor y token persistente de Wayland).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformConfig {
+    /// Índice del monitor objetivo (0 = primario). En Wayland se elige mediante el portal.
+    pub monitor_index: u32,
     pub wayland_restore_token: String,
 }
 
@@ -282,6 +284,7 @@ impl Config {
                 exit: "F3".to_string(),
             },
             platform: PlatformConfig {
+                monitor_index: 0,
                 wayland_restore_token: String::new(),
             },
             webhook: WebhookConfig {
@@ -496,6 +499,9 @@ impl Config {
             ("hotkeys", "capture_snapshot") => self.hotkeys.capture_snapshot = unquote(val),
             ("hotkeys", "exit") => self.hotkeys.exit = unquote(val),
 
+            ("platform", "monitor_index") => {
+                self.platform.monitor_index = parse_u32(val, line)?
+            }
             ("platform", "wayland_restore_token") => {
                 self.platform.wayland_restore_token = unquote(val)
             }
@@ -755,6 +761,7 @@ capture_snapshot = {}
 exit = {}
 
 [platform]
+monitor_index = {}
 wayland_restore_token = \"{}\"
 
 [webhook]
@@ -839,6 +846,7 @@ url = \"{}\"
             self.hotkeys.toggle_run,
             self.hotkeys.capture_snapshot,
             self.hotkeys.exit,
+            self.platform.monitor_index,
             self.platform.wayland_restore_token,
             self.webhook.enabled,
             self.webhook.url,
@@ -982,5 +990,31 @@ mod tests {
         assert_eq!(cfg.controller.kp, cfg2.controller.kp);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn monitor_index_default_parse_and_roundtrip() {
+        let defaults = Config::optimized_defaults();
+        assert_eq!(defaults.platform.monitor_index, 0);
+
+        // Retrocompatibilidad: clave ausente mantiene default 0.
+        let legacy = "[platform]\nwayland_restore_token = \"abc\"\n";
+        let parsed_legacy = Config::parse(legacy).expect("parse legacy platform");
+        assert_eq!(parsed_legacy.platform.monitor_index, 0);
+        assert_eq!(parsed_legacy.platform.wayland_restore_token, "abc");
+
+        // Parse explícito y roundtrip.
+        let explicit = "[platform]\nmonitor_index = 1\n";
+        let mut parsed = Config::parse(explicit).expect("parse monitor_index");
+        assert_eq!(parsed.platform.monitor_index, 1);
+        let reparsed = Config::parse(&parsed.to_ini()).expect("roundtrip monitor_index");
+        assert_eq!(reparsed.platform.monitor_index, 1);
+
+        // Valor no válido rechazado.
+        assert!(Config::parse("[platform]\nmonitor_index = -1\n").is_err());
+        assert!(Config::parse("[platform]\nmonitor_index = dos\n").is_err());
+
+        parsed.platform.monitor_index = 2;
+        assert!(parsed.to_ini().contains("monitor_index = 2"));
     }
 }

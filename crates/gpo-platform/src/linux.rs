@@ -101,9 +101,10 @@ pub fn create_backends(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
 }
 
 fn create_x11_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
-    let capture = X11Capture::new()?;
-    let input = X11Input::new()?;
-    let (hotkeys, mut warnings) = LinuxHotkeys::new_or_noop(cfg);
+    let (capture, mut warnings) = X11Capture::new(cfg.platform.monitor_index)?;
+    let input = X11Input::new(capture.origin_x, capture.origin_y)?;
+    let (hotkeys, hk_warnings) = LinuxHotkeys::new_or_noop(cfg);
+    warnings.extend(hk_warnings);
     if env::var_os("WAYLAND_DISPLAY").is_some() {
         warnings.push("Usando capa de compatibilidad XWayland/X11.".to_string());
     }
@@ -130,12 +131,26 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     // que `gpo-gui` lo persista en `config.ini`.
     let portal_res = request_wayland_screencast(stored_token);
 
-    let (capture, restore_token, backend_name): (
+    let (capture, restore_token, backend_name, origin): (
         Box<dyn CaptureBackend + Send>,
         Option<String>,
         &'static str,
+        (i32, i32),
     ) = match portal_res {
-        Ok((node_id, width, height, pw_fd, new_token)) => {
+        Ok((node_id, width, height, position, pw_fd, new_token)) => {
+            // Invariante multi-monitor: `gpo-core` convierte NormPoint usando solo el
+            // tamaño del monitor capturado; sumamos el origen del stream a `X11Input`
+            // para que los clics caigan en la pantalla elegida en el portal.
+            let origin = if let Some((ox, oy)) = position {
+                (ox, oy)
+            } else {
+                let fallback = query_randr_origin_fallback(cfg.platform.monitor_index);
+                warnings.push(format!(
+                    "El compositor Wayland no reportó posición del monitor en ScreenCast; usando offset RandR fallback ({}, {}). Si los clics caen en otra pantalla, ajusta monitor_index.",
+                    fallback.0, fallback.1
+                ));
+                fallback
+            };
             warnings.push(
                 "Portal XDG ScreenCast autorizado; captura activa vía PipeWire en hilo dedicado."
                     .to_string(),
@@ -144,16 +159,19 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
                 Box::new(WaylandPortalCapture::new(node_id, width, height, pw_fd)),
                 new_token,
                 "linux-wayland",
+                origin,
             )
         }
         Err(portal_err) => {
             // Si el portal falla o fue cancelado, intentar fallback explícito a XWayland/X11.
-            match X11Capture::new() {
-                Ok(x11_cap) => {
+            match X11Capture::new(cfg.platform.monitor_index) {
+                Ok((x11_cap, x11_warnings)) => {
+                    let origin = (x11_cap.origin_x, x11_cap.origin_y);
+                    warnings.extend(x11_warnings);
                     warnings.push(format!(
                         "Portal Wayland no disponible ({portal_err}); usando fallback XWayland."
                     ));
-                    (Box::new(x11_cap), None, "linux-xwayland-fallback")
+                    (Box::new(x11_cap), None, "linux-xwayland-fallback", origin)
                 }
                 Err(_) => {
                     return Err(PlatformError(format!(
@@ -164,7 +182,7 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
         }
     };
 
-    let input = X11Input::new().map_err(|e| {
+    let input = X11Input::new(origin.0, origin.1).map_err(|e| {
         PlatformError(format!(
             "Error al iniciar entrada en Wayland/XWayland ({e}). Asegúrese de que XWayland esté activo o use botones de la GUI."
         ))
@@ -197,11 +215,12 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     Ok(bundle)
 }
 
-/// Solicita autorización al portal XDG `ScreenCast` y devuelve `(node_id, w, h, fd, restore_token)`.
+/// Solicita autorización al portal XDG `ScreenCast` y devuelve `(node_id, w, h, pos, fd, restore_token)`.
 #[cfg(feature = "linux-wayland")]
+#[allow(clippy::type_complexity)]
 fn request_wayland_screencast(
     restore_token: Option<&str>,
-) -> Result<(u32, u32, u32, std::os::fd::OwnedFd, Option<String>), String> {
+) -> Result<(u32, u32, u32, Option<(i32, i32)>, std::os::fd::OwnedFd, Option<String>), String> {
     use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
     use ashpd::desktop::PersistMode;
 
@@ -238,6 +257,7 @@ fn request_wayland_screencast(
             .first()
             .ok_or_else(|| "el portal ScreenCast no devolvió ningún stream de video".to_string())?;
         let (w, h) = stream.size().unwrap_or((1920, 1080));
+        let position = stream.position();
         let node_id = stream.pipe_wire_node_id();
         let new_token = response.restore_token().map(ToOwned::to_owned);
         let pw_fd = proxy
@@ -245,7 +265,14 @@ fn request_wayland_screencast(
             .await
             .map_err(|e| format!("falló open_pipe_wire_remote: {e}"))?;
 
-        Ok((node_id, w.max(1) as u32, h.max(1) as u32, pw_fd, new_token))
+        Ok((
+            node_id,
+            w.max(1) as u32,
+            h.max(1) as u32,
+            position,
+            pw_fd,
+            new_token,
+        ))
     })
 }
 
@@ -630,15 +657,70 @@ fn run_pipewire_loop(
     Ok(())
 }
 
+type MonitorBounds = (i32, i32, u32, u32);
+
+/// Consulta monitores activos vía RandR para obtener `(origin_x, origin_y, w, h)`.
+fn query_randr_monitor(
+    conn: &RustConnection,
+    root: Window,
+    monitor_index: u32,
+) -> (Option<MonitorBounds>, Option<String>) {
+    let reply = match x11rb::protocol::randr::get_monitors(conn, root, true)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    {
+        Some(r) if !r.monitors.is_empty() => r,
+        _ => return (None, None),
+    };
+
+    let idx = monitor_index as usize;
+    let (chosen, warning) = if idx < reply.monitors.len() {
+        (&reply.monitors[idx], None)
+    } else {
+        (
+            &reply.monitors[0],
+            Some(format!(
+                "monitor_index={monitor_index} fuera de rango ({} monitor(es) RandR); usando monitor 0.",
+                reply.monitors.len()
+            )),
+        )
+    };
+    (
+        Some((
+            i32::from(chosen.x),
+            i32::from(chosen.y),
+            u32::from(chosen.width).max(1),
+            u32::from(chosen.height).max(1),
+        )),
+        warning,
+    )
+}
+
+#[cfg(feature = "linux-wayland")]
+fn query_randr_origin_fallback(monitor_index: u32) -> (i32, i32) {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return (0, 0);
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return (0, 0);
+    };
+    match query_randr_monitor(&conn, screen.root, monitor_index).0 {
+        Some((ox, oy, _, _)) => (ox, oy),
+        None => (0, 0),
+    }
+}
+
 /// Captura de pantalla en X11 mediante `x11rb` (`GetImage` en formato `Z_PIXMAP`).
 struct X11Capture {
     conn: RustConnection,
     root: Window,
+    origin_x: i32,
+    origin_y: i32,
     info: CaptureInfo,
 }
 
 impl X11Capture {
-    fn new() -> Result<Self, PlatformError> {
+    fn new(monitor_index: u32) -> Result<(Self, Vec<String>), PlatformError> {
         let (conn, screen_num) = RustConnection::connect(None)
             .map_err(|e| PlatformError(format!("No se pudo conectar al servidor X11: {e}")))?;
         let screen = conn
@@ -647,12 +729,31 @@ impl X11Capture {
             .get(screen_num)
             .ok_or_else(|| PlatformError("Pantalla X11 no encontrada.".to_string()))?;
         let root = screen.root;
+        let root_w = u32::from(screen.width_in_pixels).max(1);
+        let root_h = u32::from(screen.height_in_pixels).max(1);
+
+        let mut warnings = Vec::new();
+        let (selected, warn) = query_randr_monitor(&conn, root, monitor_index);
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+        let (origin_x, origin_y, screen_w, screen_h) = selected.unwrap_or((0, 0, root_w, root_h));
+
         let info = CaptureInfo {
-            screen_w: u32::from(screen.width_in_pixels).max(1),
-            screen_h: u32::from(screen.height_in_pixels).max(1),
+            screen_w,
+            screen_h,
             scale_factor: 1.0,
         };
-        Ok(Self { conn, root, info })
+        Ok((
+            Self {
+                conn,
+                root,
+                origin_x,
+                origin_y,
+                info,
+            },
+            warnings,
+        ))
     }
 }
 
@@ -663,10 +764,12 @@ impl CaptureBackend for X11Capture {
         }
         let max_w = self.info.screen_w as i32;
         let max_h = self.info.screen_h as i32;
-        let x = roi.x.clamp(0, max_w.saturating_sub(1)) as i16;
-        let y = roi.y.clamp(0, max_h.saturating_sub(1)) as i16;
-        let w = (roi.w as i32).min(max_w - i32::from(x)).max(1) as u16;
-        let h = (roi.h as i32).min(max_h - i32::from(y)).max(1) as u16;
+        let rel_x = roi.x.clamp(0, max_w.saturating_sub(1));
+        let rel_y = roi.y.clamp(0, max_h.saturating_sub(1));
+        let x = self.origin_x.saturating_add(rel_x) as i16;
+        let y = self.origin_y.saturating_add(rel_y) as i16;
+        let w = (roi.w as i32).min(max_w - rel_x).max(1) as u16;
+        let h = (roi.h as i32).min(max_h - rel_y).max(1) as u16;
 
         let reply = xproto::get_image(
             &self.conn,
@@ -717,24 +820,32 @@ impl CaptureBackend for X11Capture {
 /// Entrada de ratón/teclado en X11/XWayland respaldada por `enigo` (`x11rb`).
 struct X11Input {
     enigo: Enigo,
+    origin_x: i32,
+    origin_y: i32,
 }
 
 impl X11Input {
-    fn new() -> Result<Self, PlatformError> {
+    fn new(origin_x: i32, origin_y: i32) -> Result<Self, PlatformError> {
         let settings = Settings {
             linux_delay: 0,
             ..Settings::default()
         };
         let enigo = Enigo::new(&settings)
             .map_err(|e| PlatformError(format!("No se pudo inicializar enigo/X11: {e}")))?;
-        Ok(Self { enigo })
+        Ok(Self {
+            enigo,
+            origin_x,
+            origin_y,
+        })
     }
 }
 
 impl InputBackend for X11Input {
     fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), InputError> {
+        let abs_x = self.origin_x.saturating_add(x);
+        let abs_y = self.origin_y.saturating_add(y);
         self.enigo
-            .move_mouse(x, y, Coordinate::Abs)
+            .move_mouse(abs_x, abs_y, Coordinate::Abs)
             .map_err(|e| InputError::Backend(format!("move_mouse X11 falló: {e}")))
     }
 

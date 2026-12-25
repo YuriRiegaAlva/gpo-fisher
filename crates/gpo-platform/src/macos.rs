@@ -40,10 +40,11 @@ pub fn check_permissions() -> Vec<String> {
 
 /// Construye el bundle completo para macOS.
 pub fn create_backends(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
-    let capture = XcapCapture::new()?;
+    let (capture, mut warnings) = XcapCapture::new(cfg.platform.monitor_index)?;
     let scale = capture.info().scale_factor;
-    let input = MacosInput::new(scale)?;
-    let (hotkeys, mut warnings) = MacosHotkeys::new_or_noop(cfg);
+    let input = MacosInput::new(scale, capture.origin_x, capture.origin_y)?;
+    let (hotkeys, hk_warnings) = MacosHotkeys::new_or_noop(cfg);
+    warnings.extend(hk_warnings);
     warnings.extend(check_permissions());
 
     Ok(PlatformBundle {
@@ -60,20 +61,40 @@ pub fn create_backends(cfg: &Config) -> Result<PlatformBundle, PlatformError> {
 /// Captura de pantalla basada en `xcap::Monitor` con conversión RGBA -> BGRA reutilizando buffer.
 struct XcapCapture {
     monitor: Monitor,
+    origin_x: i32,
+    origin_y: i32,
     info: CaptureInfo,
     scratch: FrameBuffer,
 }
 
 impl XcapCapture {
-    fn new() -> Result<Self, PlatformError> {
-        let monitors = Monitor::all()
+    fn new(monitor_index: u32) -> Result<(Self, Vec<String>), PlatformError> {
+        let mut monitors = Monitor::all()
             .map_err(|e| PlatformError(format!("No se pudieron enumerar monitores macOS: {e}")))?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .or_else(|| Monitor::all().ok().and_then(|mut list| list.pop()))
-            .ok_or_else(|| PlatformError("No se encontró ningún monitor en macOS.".to_string()))?;
+        if monitors.is_empty() {
+            return Err(PlatformError(
+                "No se encontró ningún monitor en macOS.".to_string(),
+            ));
+        }
 
+        let mut warnings = Vec::new();
+        let idx = monitor_index as usize;
+        let monitor = if idx < monitors.len() {
+            monitors.swap_remove(idx)
+        } else {
+            warnings.push(format!(
+                "monitor_index={monitor_index} fuera de rango ({} monitor(es)); usando monitor primario.",
+                monitors.len()
+            ));
+            let primary_idx = monitors
+                .iter()
+                .position(|m| m.is_primary().unwrap_or(false))
+                .unwrap_or(0);
+            monitors.swap_remove(primary_idx)
+        };
+
+        let origin_x = monitor.x().unwrap_or(0);
+        let origin_y = monitor.y().unwrap_or(0);
         let width = monitor
             .width()
             .map_err(|e| PlatformError(format!("Error al leer ancho del monitor: {e}")))?;
@@ -82,15 +103,20 @@ impl XcapCapture {
             .map_err(|e| PlatformError(format!("Error al leer alto del monitor: {e}")))?;
         let scale_factor = monitor.scale_factor().unwrap_or(1.0);
 
-        Ok(Self {
-            monitor,
-            info: CaptureInfo {
-                screen_w: width.max(1),
-                screen_h: height.max(1),
-                scale_factor,
+        Ok((
+            Self {
+                monitor,
+                origin_x,
+                origin_y,
+                info: CaptureInfo {
+                    screen_w: width.max(1),
+                    screen_h: height.max(1),
+                    scale_factor,
+                },
+                scratch: FrameBuffer::new_empty(),
             },
-            scratch: FrameBuffer::new_empty(),
-        })
+            warnings,
+        ))
     }
 
     fn capture_into_scratch(&mut self) -> Result<(), CaptureError> {
@@ -143,24 +169,30 @@ impl CaptureBackend for XcapCapture {
 struct MacosInput {
     enigo: Enigo,
     scale_factor: f32,
+    origin_x: i32,
+    origin_y: i32,
 }
 
 impl MacosInput {
-    fn new(scale_factor: f32) -> Result<Self, PlatformError> {
+    fn new(scale_factor: f32, origin_x: i32, origin_y: i32) -> Result<Self, PlatformError> {
         let enigo = Enigo::new(&Settings::default())
             .map_err(|e| PlatformError(format!("No se pudo inicializar enigo/CGEvent: {e}")))?;
         Ok(Self {
             enigo,
             scale_factor,
+            origin_x,
+            origin_y,
         })
     }
 }
 
 impl InputBackend for MacosInput {
     fn move_mouse(&mut self, x: i32, y: i32) -> Result<(), InputError> {
-        // Invariante Retina: `gpo-core` opera en píxeles de captura, mientras que
-        // `CGEvent` espera puntos lógicos del monitor principal.
-        let (lx, ly) = phys_to_logical(x, y, self.scale_factor);
+        // Invariante Retina + multi-monitor: primero desplazamos por el origen
+        // del monitor seleccionado y luego convertimos píxeles físicos a puntos lógicos.
+        let abs_x = self.origin_x.saturating_add(x);
+        let abs_y = self.origin_y.saturating_add(y);
+        let (lx, ly) = phys_to_logical(abs_x, abs_y, self.scale_factor);
         self.enigo
             .move_mouse(lx, ly, Coordinate::Abs)
             .map_err(|e| InputError::Backend(format!("move_mouse macOS falló: {e}")))
