@@ -113,6 +113,7 @@ pub struct FishingSession {
     is_holding_click: bool,
     has_focused_roblox: bool,
     bait_loop_counter: u32,
+    catches_since_fruit_store: u32,
     wait_started_at: Option<Instant>,
     reeling_started_at: Option<Instant>,
     reeling_miss_frames: u32,
@@ -138,6 +139,7 @@ impl FishingSession {
             is_holding_click: false,
             has_focused_roblox: false,
             bait_loop_counter: 0,
+            catches_since_fruit_store: 0,
             wait_started_at: None,
             reeling_started_at: None,
             reeling_miss_frames: 0,
@@ -155,6 +157,7 @@ impl FishingSession {
     pub fn start(&mut self) {
         self.running = true;
         self.has_focused_roblox = false;
+        self.catches_since_fruit_store = 0;
         self.wait_started_at = None;
         self.reeling_started_at = None;
         self.reeling_miss_frames = 0;
@@ -257,9 +260,13 @@ impl FishingSession {
                     }
                 }
 
-                // Almacenamiento automático de fruta del diablo.
-                if self.cfg.automation.auto_store_devil_fruit {
+                // Almacenamiento automático de fruta del diablo cada N capturas confirmadas.
+                if self.cfg.automation.auto_store_devil_fruit
+                    && self.catches_since_fruit_store
+                        >= self.cfg.automation.store_fruit_every_n_catches.max(1)
+                {
                     self.run_auto_store_fruit(inp, clk, info.screen_w, info.screen_h)?;
+                    self.catches_since_fruit_store = 0;
                     self.stats.fruit_stores += 1;
                     events.push(SessionEvent::FruitStored);
                 }
@@ -428,6 +435,8 @@ impl FishingSession {
 
                             if elapsed >= self.cfg.timings.min_catch_duration_s {
                                 self.stats.catches += 1;
+                                self.catches_since_fruit_store =
+                                    self.catches_since_fruit_store.saturating_add(1);
                                 events.push(SessionEvent::CatchCompleted {
                                     total: self.stats.catches,
                                 });
@@ -744,13 +753,12 @@ mod tests {
 
         session.start();
 
-        // PreCast -> Casting (enfoca Roblox, compra cebo, guarda fruta)
+        // PreCast -> Casting (enfoca Roblox, compra cebo; NO guarda fruta al iniciar)
         let out = session.step(&mut cap, &mut inp, &clk).unwrap();
         assert_eq!(out.phase, MacroPhase::Casting);
         assert_eq!(inp.focused, vec!["Roblox"]);
         assert_eq!(inp.typed, vec!["1"]);
-        assert!(inp.taps.contains(&Key::Shift));
-        assert!(inp.taps.contains(&Key::Backspace));
+        assert_eq!(session.stats().fruit_stores, 0);
 
         // Casting -> WaitingBite
         let out = session.step(&mut cap, &mut inp, &clk).unwrap();
@@ -910,5 +918,60 @@ mod tests {
         assert!(!session.is_holding_click());
         assert_eq!(session.phase(), MacroPhase::Idle);
         assert_eq!(inp.mouse_ups, ups_before + 1);
+    }
+
+    #[test]
+    fn auto_store_does_not_run_on_first_precast_or_before_n_catches() {
+        let mut cfg = fast_config();
+        cfg.automation.auto_store_devil_fruit = true;
+        cfg.automation.store_fruit_every_n_catches = 3;
+        cfg.vision.reeling_miss_frames = 1;
+        cfg.timings.min_catch_duration_s = 0.0;
+
+        let mut session = FishingSession::new(cfg);
+        let mut cap = MockCapture {
+            mode: MockFrame::Idle,
+        };
+        let mut inp = MockInput::default();
+        let clk = FakeClock::new();
+
+        session.start();
+
+        // Ciclo 1..3: antes de llegar a 3 capturas confirmadas NO debe guardar fruta.
+        for expected_catches in 1..=3u64 {
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast -> Casting
+            assert_eq!(session.stats().fruit_stores, 0);
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting -> WaitingBite
+
+            cap.mode = MockFrame::Active {
+                target_y: 60,
+                bar_y: 120,
+            };
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // WaitingBite -> Reeling
+            cap.mode = MockFrame::Idle;
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Reeling -> PostFishDelay
+            assert_eq!(session.stats().catches, expected_catches);
+            let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PostFishDelay -> PreCast
+        }
+
+        // En el siguiente PreCast (tras 3 capturas) SÍ guarda fruta y reinicia el contador.
+        let out = session.step(&mut cap, &mut inp, &clk).unwrap();
+        assert_eq!(session.stats().fruit_stores, 1);
+        assert!(out.events.contains(&SessionEvent::FruitStored));
+        assert!(inp.taps.contains(&Key::Shift));
+        assert!(inp.taps.contains(&Key::Backspace));
+
+        // El siguiente PreCast sin nuevas capturas vuelve a omitirlo.
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Casting
+        cap.mode = MockFrame::Active {
+            target_y: 60,
+            bar_y: 120,
+        };
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Waiting -> Reeling
+        cap.mode = MockFrame::Idle;
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // Reeling -> PostFish
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PostFish -> PreCast
+        let _ = session.step(&mut cap, &mut inp, &clk).unwrap(); // PreCast -> Casting (solo 1 captura desde store)
+        assert_eq!(session.stats().fruit_stores, 1);
     }
 }

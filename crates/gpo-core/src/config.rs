@@ -120,6 +120,8 @@ pub struct AutomationConfig {
     pub auto_buy_common_bait: bool,
     pub loops_per_purchase: u32,
     pub auto_store_devil_fruit: bool,
+    /// Número de capturas confirmadas entre intentos de guardar fruta del diablo (>= 1).
+    pub store_fruit_every_n_catches: u32,
     pub anti_afk_enabled: bool,
     pub anti_afk_interval_s: f32,
     pub anti_macro_enabled: bool,
@@ -148,6 +150,34 @@ pub struct PlatformConfig {
 pub struct WebhookConfig {
     pub enabled: bool,
     pub url: String,
+}
+
+/// Perfiles rápidos de temporización y respuesta del controlador.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPreset {
+    Default,
+    Fast,
+    Safe,
+}
+
+impl ConfigPreset {
+    /// Etiqueta en español para botones/selectores de la GUI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Predeterminado",
+            Self::Fast => "Rápido (riesgo lag)",
+            Self::Safe => "Seguro (anti-lag)",
+        }
+    }
+
+    /// Descripción breve con el intercambio velocidad/estabilidad.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => "Valores equilibrados y probados para latencia normal.",
+            Self::Fast => "Delays cortos entre acciones; si hay lag o caída de FPS puede perder algún clic.",
+            Self::Safe => "Delays más amplios y mayor antirrebote para equipos lentos o con lag.",
+        }
+    }
 }
 
 /// Configuración completa de `gpo-fisher`.
@@ -282,6 +312,7 @@ impl Config {
                 auto_buy_common_bait: false,
                 loops_per_purchase: 100,
                 auto_store_devil_fruit: false,
+                store_fruit_every_n_catches: 10,
                 anti_afk_enabled: true,
                 anti_afk_interval_s: 240.0,
                 anti_macro_enabled: true,
@@ -496,6 +527,9 @@ impl Config {
             ("automation", "auto_store_devil_fruit") => {
                 self.automation.auto_store_devil_fruit = parse_bool(val, line)?
             }
+            ("automation", "store_fruit_every_n_catches") => {
+                self.automation.store_fruit_every_n_catches = parse_u32(val, line)?
+            }
             ("automation", "anti_afk_enabled") => {
                 self.automation.anti_afk_enabled = parse_bool(val, line)?
             }
@@ -685,8 +719,85 @@ impl Config {
                 "loops_per_purchase debe ser >= 1".to_string(),
             ));
         }
+        if self.automation.store_fruit_every_n_catches == 0 {
+            return Err(ConfigError::Validation(
+                "store_fruit_every_n_catches debe ser >= 1".to_string(),
+            ));
+        }
 
         Ok(())
+    }
+
+    /// Aplica un preset de velocidad/estabilidad preservando calibración (`roi`, `points`),
+    /// plataforma (`monitor_index`, `wayland_restore_token`), atajos, webhook, rangos HSV,
+    /// `recast_timeout_s` y toggles/teclas de automatización.
+    pub fn apply_preset(&mut self, preset: ConfigPreset) {
+        let t = &mut self.timings;
+        match preset {
+            ConfigPreset::Default => {
+                t.rod_select_delay_s = 0.50;
+                t.auto_select_bait_delay_s = 0.50;
+                t.cursor_move_delay_s = 0.05;
+                t.cast_hold_s = 1.00;
+                t.post_fish_delay_s = 2.00;
+                t.scan_loop_delay_s = 0.05;
+                t.min_catch_duration_s = 0.50;
+                t.pre_cast_e_delay_s = 3.00;
+                t.pre_cast_click_delay_s = 3.00;
+                t.pre_cast_type_delay_s = 3.00;
+                t.store_fruit_hotkey_delay_s = 1.00;
+                t.store_fruit_click_delay_s = 2.00;
+                t.store_fruit_shift_delay_s = 0.50;
+                t.store_fruit_backspace_delay_s = 1.50;
+                t.roblox_focus_delay_s = 0.20;
+                t.roblox_post_focus_delay_s = 1.00;
+                self.controller.target_hz = 60;
+                self.controller.state_resend_interval_s = 0.50;
+                self.vision.reeling_miss_frames = 5;
+            }
+            ConfigPreset::Fast => {
+                t.rod_select_delay_s = 0.18;
+                t.auto_select_bait_delay_s = 0.18;
+                t.cursor_move_delay_s = 0.02;
+                t.cast_hold_s = 0.85;
+                t.post_fish_delay_s = 0.70;
+                t.scan_loop_delay_s = 0.025;
+                t.min_catch_duration_s = 0.35;
+                t.pre_cast_e_delay_s = 1.20;
+                t.pre_cast_click_delay_s = 1.20;
+                t.pre_cast_type_delay_s = 1.20;
+                t.store_fruit_hotkey_delay_s = 0.45;
+                t.store_fruit_click_delay_s = 0.85;
+                t.store_fruit_shift_delay_s = 0.22;
+                t.store_fruit_backspace_delay_s = 0.65;
+                t.roblox_focus_delay_s = 0.10;
+                t.roblox_post_focus_delay_s = 0.45;
+                self.controller.target_hz = 90;
+                self.controller.state_resend_interval_s = 0.35;
+                self.vision.reeling_miss_frames = 4;
+            }
+            ConfigPreset::Safe => {
+                t.rod_select_delay_s = 0.75;
+                t.auto_select_bait_delay_s = 0.75;
+                t.cursor_move_delay_s = 0.09;
+                t.cast_hold_s = 1.10;
+                t.post_fish_delay_s = 2.80;
+                t.scan_loop_delay_s = 0.08;
+                t.min_catch_duration_s = 0.65;
+                t.pre_cast_e_delay_s = 4.00;
+                t.pre_cast_click_delay_s = 4.00;
+                t.pre_cast_type_delay_s = 4.00;
+                t.store_fruit_hotkey_delay_s = 1.40;
+                t.store_fruit_click_delay_s = 2.60;
+                t.store_fruit_shift_delay_s = 0.70;
+                t.store_fruit_backspace_delay_s = 2.00;
+                t.roblox_focus_delay_s = 0.35;
+                t.roblox_post_focus_delay_s = 1.50;
+                self.controller.target_hz = 45;
+                self.controller.state_resend_interval_s = 0.60;
+                self.vision.reeling_miss_frames = 8;
+            }
+        }
     }
 
     /// Serializa la configuración a formato INI legible con comentarios.
@@ -780,6 +891,7 @@ auto_select_top_bait = {}
 auto_buy_common_bait = {}
 loops_per_purchase = {}
 auto_store_devil_fruit = {}
+store_fruit_every_n_catches = {}
 anti_afk_enabled = {}
 anti_afk_interval_s = {:.1}
 anti_macro_enabled = {}
@@ -872,6 +984,7 @@ url = \"{}\"
             self.automation.auto_buy_common_bait,
             self.automation.loops_per_purchase,
             self.automation.auto_store_devil_fruit,
+            self.automation.store_fruit_every_n_catches,
             self.automation.anti_afk_enabled,
             self.automation.anti_afk_interval_s,
             self.automation.anti_macro_enabled,
@@ -1080,5 +1193,73 @@ mod tests {
         assert!(Config::parse("[vision]\nmax_border_px = 33\n").is_err());
         assert!(Config::parse("[vision]\nreeling_miss_frames = 0\n").is_err());
         assert!(Config::parse("[timings]\nmin_catch_duration_s = -0.1\n").is_err());
+    }
+
+    #[test]
+    fn store_fruit_every_n_catches_compat_and_validation() {
+        let defaults = Config::optimized_defaults();
+        assert_eq!(defaults.automation.store_fruit_every_n_catches, 10);
+
+        // Retrocompatibilidad: clave ausente mantiene default 10.
+        let legacy = "[automation]\nauto_store_devil_fruit = true\n";
+        let parsed = Config::parse(legacy).expect("parse legacy store interval");
+        assert_eq!(parsed.automation.store_fruit_every_n_catches, 10);
+
+        // Roundtrip.
+        let custom = Config::parse("[automation]\nstore_fruit_every_n_catches = 5\n")
+            .expect("parse custom store interval");
+        let reparsed = Config::parse(&custom.to_ini()).expect("roundtrip store interval");
+        assert_eq!(reparsed.automation.store_fruit_every_n_catches, 5);
+
+        // Rechaza 0.
+        assert!(Config::parse("[automation]\nstore_fruit_every_n_catches = 0\n").is_err());
+    }
+
+    #[test]
+    fn apply_preset_changes_speed_and_preserves_calibration() {
+        let mut cfg = Config::optimized_defaults();
+        cfg.roi.area = NormRect {
+            x1: 0.1,
+            y1: 0.2,
+            x2: 0.3,
+            y2: 0.8,
+        };
+        cfg.points.water_point = NormPoint { x: 0.42, y: 0.21 };
+        cfg.platform.monitor_index = 1;
+        cfg.platform.wayland_restore_token = "tok-xyz".to_string();
+        cfg.automation.auto_store_devil_fruit = true;
+        cfg.automation.store_fruit_every_n_catches = 7;
+        cfg.timings.recast_timeout_s = 45.0;
+        cfg.vision.blue.s_max = 0.72;
+        cfg.hotkeys.toggle_run = "F4".to_string();
+        cfg.webhook.enabled = true;
+        cfg.webhook.url = "https://example.invalid/hook".to_string();
+
+        cfg.apply_preset(ConfigPreset::Fast);
+        assert_eq!(cfg.controller.target_hz, 90);
+        assert!((cfg.timings.rod_select_delay_s - 0.18).abs() < 1e-4);
+        assert_eq!(cfg.vision.reeling_miss_frames, 4);
+
+        // Preservación estricta de calibración y ajustes del usuario.
+        assert!((cfg.roi.area.x1 - 0.1).abs() < 1e-5);
+        assert!((cfg.points.water_point.x - 0.42).abs() < 1e-5);
+        assert_eq!(cfg.platform.monitor_index, 1);
+        assert_eq!(cfg.platform.wayland_restore_token, "tok-xyz");
+        assert!(cfg.automation.auto_store_devil_fruit);
+        assert_eq!(cfg.automation.store_fruit_every_n_catches, 7);
+        assert!((cfg.timings.recast_timeout_s - 45.0).abs() < 1e-4);
+        assert!((cfg.vision.blue.s_max - 0.72).abs() < 1e-4);
+        assert_eq!(cfg.hotkeys.toggle_run, "F4");
+        assert!(cfg.webhook.enabled);
+
+        cfg.apply_preset(ConfigPreset::Safe);
+        assert_eq!(cfg.controller.target_hz, 45);
+        assert_eq!(cfg.vision.reeling_miss_frames, 8);
+        assert!((cfg.timings.post_fish_delay_s - 2.80).abs() < 1e-4);
+
+        cfg.apply_preset(ConfigPreset::Default);
+        assert_eq!(cfg.controller.target_hz, 60);
+        assert_eq!(cfg.vision.reeling_miss_frames, 5);
+        assert!((cfg.timings.post_fish_delay_s - 2.00).abs() < 1e-4);
     }
 }

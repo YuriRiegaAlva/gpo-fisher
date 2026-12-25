@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use gpo_core::config::Config;
+use gpo_core::config::{Config, ConfigPreset};
 use gpo_core::frame::{FrameBuffer, HsvRange};
 use gpo_core::state::{FishingSession, MacroPhase, SessionEvent, SessionStats};
 use gpo_core::vision::{analyze_frame, FrameObservation};
@@ -552,9 +552,10 @@ fn dispatch_session_event(ev: &SessionEvent, cfg: &Config, ui_tx: &Sender<UiUpda
             )));
         }
         SessionEvent::FruitStored => {
-            let _ = ui_tx.send(UiUpdate::Event(
-                "Fruta del diablo guardada automáticamente.".to_string(),
-            ));
+            let _ = ui_tx.send(UiUpdate::Event(format!(
+                "Intento de guardado de fruta ejecutado (cada {} capturas).",
+                cfg.automation.store_fruit_every_n_catches
+            )));
         }
         SessionEvent::Error(err) => {
             let _ = ui_tx.send(UiUpdate::Error(err.clone()));
@@ -587,6 +588,9 @@ struct GpoApp {
     screen_h: u32,
     permission_warnings: Vec<String>,
     logs: VecDeque<String>,
+    app_started_at: Instant,
+    last_event_at: Option<Instant>,
+    last_preset: Option<ConfigPreset>,
 
     // Vista previa ROI
     preview_tex: Option<egui::TextureHandle>,
@@ -653,7 +657,10 @@ impl GpoApp {
             screen_w: 0,
             screen_h: 0,
             permission_warnings: Vec::new(),
-            logs: VecDeque::with_capacity(200),
+            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            app_started_at: Instant::now(),
+            last_event_at: None,
+            last_preset: None,
             preview_tex: None,
             preview_size: [0, 0],
             preview_target_y: None,
@@ -667,10 +674,75 @@ impl GpoApp {
     }
 
     fn push_log(&mut self, msg: String) {
-        if self.logs.len() >= 200 {
+        let now = Instant::now();
+        let elapsed = format_elapsed(now.duration_since(self.app_started_at));
+        let line = match self.last_event_at {
+            Some(prev) => {
+                let delta = format_delta(now.duration_since(prev));
+                format!("[{elapsed} {delta}] {msg}")
+            }
+            None => format!("[{elapsed}] {msg}"),
+        };
+        self.last_event_at = Some(now);
+        if self.logs.len() >= MAX_LOG_ENTRIES {
             self.logs.pop_front();
         }
-        self.logs.push_back(msg);
+        self.logs.push_back(line);
+    }
+
+    fn apply_preset_with_feedback(&mut self, preset: ConfigPreset) {
+        self.cfg.apply_preset(preset);
+        self.last_preset = Some(preset);
+        self.dirty_config = true;
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::ReloadConfig(Box::new(self.cfg.clone())));
+        match preset {
+            ConfigPreset::Fast => {
+                let msg = "⚠ Preset Rápido aplicado: menos delay entre acciones. Si hay lag, ping alto o caídas de FPS puede perder un clic o fallar al equipar/guardar.";
+                self.status_banner = Some((msg.to_string(), true));
+                self.push_log(msg.to_string());
+            }
+            ConfigPreset::Default | ConfigPreset::Safe => {
+                let msg = format!(
+                    "Preset {} aplicado. Pulsa «Guardar config.ini» para conservarlo.",
+                    preset.label()
+                );
+                self.status_banner = Some((msg.clone(), false));
+                self.push_log(msg);
+            }
+        }
+    }
+
+    fn show_preset_bar(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Presets:").strong());
+                for preset in [
+                    ConfigPreset::Default,
+                    ConfigPreset::Fast,
+                    ConfigPreset::Safe,
+                ] {
+                    let selected = self.last_preset == Some(preset);
+                    if ui
+                        .selectable_label(selected, preset.label())
+                        .on_hover_text(preset.description())
+                        .clicked()
+                    {
+                        self.apply_preset_with_feedback(preset);
+                    }
+                }
+            });
+            if self.last_preset == Some(ConfigPreset::Fast) {
+                ui.label(
+                    egui::RichText::new(
+                        "⚠ Preset Rápido activo: si hay lag, ping alto o caídas de FPS puede perder un clic o fallar al equipar/guardar.",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(255, 195, 70)),
+                );
+            }
+        });
     }
 
     fn save_config(&mut self, silent_if_ok: bool) {
@@ -903,7 +975,11 @@ impl GpoApp {
                             ui.label(egui::RichText::new("Sin eventos todavía.").weak());
                         }
                         for line in &self.logs {
-                            ui.label(egui::RichText::new(line).monospace().small());
+                            let mut text = egui::RichText::new(line).monospace().small();
+                            if let Some(color) = log_line_color(line) {
+                                text = text.color(color);
+                            }
+                            ui.label(text);
                         }
                     });
             });
@@ -1035,11 +1111,14 @@ impl GpoApp {
     fn show_fishing_pd_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.show_preset_bar(ui);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Restaurar defaults optimizados").clicked() {
                     let defaults = Config::optimized_defaults();
                     self.cfg.controller = defaults.controller;
                     self.cfg.vision = defaults.vision;
+                    self.last_preset = Some(ConfigPreset::Default);
                     changed = true;
                 }
                 ui.label(egui::RichText::new("Aplica los valores óptimos calibrados en gpo-core.").weak().small());
@@ -1146,6 +1225,8 @@ impl GpoApp {
     fn show_pre_cast_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.show_preset_bar(ui);
+            ui.add_space(8.0);
             ui.group(|ui| {
                 ui.heading("Teclas y automatización");
                 let a = &mut self.cfg.automation;
@@ -1172,7 +1253,22 @@ impl GpoApp {
                 ui.add_space(4.0);
                 changed |= ui.checkbox(&mut a.auto_select_top_bait, "Seleccionar cebo superior automáticamente").changed();
                 changed |= ui.checkbox(&mut a.auto_buy_common_bait, "Comprar cebo común automáticamente").changed();
-                changed |= ui.checkbox(&mut a.auto_store_devil_fruit, "Guardar fruta del diablo automáticamente").changed();
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut a.auto_store_devil_fruit,
+                            "Guardar fruta del diablo automáticamente",
+                        )
+                        .changed();
+                    ui.label("Guardar cada N capturas:");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut a.store_fruit_every_n_catches)
+                                .range(1..=100),
+                        )
+                        .on_hover_text("No se ejecuta al iniciar; solo tras N capturas reales.")
+                        .changed();
+                });
                 changed |= ui.checkbox(&mut a.anti_afk_enabled, "Anti-AFK activo").changed();
                 changed |= ui.checkbox(&mut a.anti_macro_enabled, "Recuperación anti-macro (pantalla negra) activa").changed();
                 changed |= ui.checkbox(&mut a.focus_roblox_on_start, "Enfocar ventana de Roblox al iniciar").changed();
@@ -1437,4 +1533,61 @@ fn edit_hsv_range(ui: &mut egui::Ui, title: &str, range: &mut HsvRange) -> bool 
             });
     });
     changed
+}
+
+const MAX_LOG_ENTRIES: usize = 200;
+
+/// Formatea una duración acumulada desde el arranque como `+HH:MM:SS`.
+fn format_elapsed(d: Duration) -> String {
+    let total_s = d.as_secs();
+    let hours = total_s / 3600;
+    let mins = (total_s % 3600) / 60;
+    let secs = total_s % 60;
+    format!("+{hours:02}:{mins:02}:{secs:02}")
+}
+
+/// Formatea el tiempo transcurrido desde el evento previo como `ΔX.Ys`.
+fn format_delta(d: Duration) -> String {
+    format!("Δ{:.1}s", d.as_secs_f32())
+}
+
+/// Devuelve un color suave según la severidad del texto en el log de eventos.
+fn log_line_color(line: &str) -> Option<egui::Color32> {
+    if line.contains("[ERROR]")
+        || line.contains("Error")
+        || line.contains("ANTI-MACRO")
+        || line.contains("falló")
+    {
+        Some(egui::Color32::from_rgb(255, 125, 115))
+    } else if line.contains("Timeout")
+        || line.contains("AVISO")
+        || line.contains("riesgo")
+        || line.contains("Advertencia")
+        || line.contains('⚠')
+    {
+        Some(egui::Color32::from_rgb(255, 200, 95))
+    } else if line.contains("Pez capturado") || line.contains("ACTIVO") {
+        Some(egui::Color32::from_rgb(105, 235, 145))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_elapsed_formats_hms() {
+        assert_eq!(format_elapsed(Duration::from_secs(0)), "+00:00:00");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "+00:01:05");
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "+01:01:01");
+    }
+
+    #[test]
+    fn format_delta_formats_tenths() {
+        assert_eq!(format_delta(Duration::from_secs_f32(0.05)), "Δ0.1s");
+        assert_eq!(format_delta(Duration::from_secs_f32(6.12)), "Δ6.1s");
+        assert_eq!(format_delta(Duration::from_secs_f32(30.0)), "Δ30.0s");
+    }
 }
