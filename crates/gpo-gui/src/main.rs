@@ -430,14 +430,18 @@ fn spawn_worker(
                         state.bundle.clock.as_ref(),
                     ) {
                         Ok(outcome) => {
-                            for ev in outcome.events {
-                                dispatch_session_event(&ev, &cfg, &ui_tx);
+                            if !outcome.events.is_empty() {
+                                for ev in outcome.events {
+                                    dispatch_session_event(&ev, &cfg, &ui_tx);
+                                }
+                                repaint_ctx.request_repaint();
                             }
                         }
                         Err(err) => {
                             let msg = format!("Error en sesión (pausa segura activada): {err}");
                             let _ = state.session.pause(state.bundle.input.as_mut());
                             let _ = ui_tx.send(UiUpdate::Error(msg.clone()));
+                            repaint_ctx.request_repaint();
                             if cfg.webhook.enabled && !cfg.webhook.url.trim().is_empty() {
                                 let _ = webhook::send_async(
                                     cfg.webhook.url.clone(),
