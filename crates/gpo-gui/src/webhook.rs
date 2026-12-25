@@ -21,6 +21,7 @@ pub const WEBHOOK_COMPILED: bool = false;
 
 /// Escapa caracteres especiales para incrustar una cadena dentro de JSON válido
 /// sin añadir dependencia de `serde_json`.
+#[cfg(any(feature = "webhook", test))]
 pub fn escape_json(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
@@ -41,6 +42,7 @@ pub fn escape_json(input: &str) -> String {
 }
 
 /// Construye un cuerpo JSON compatible con webhooks de Discord (`{"content": "..."}`).
+#[cfg(any(feature = "webhook", test))]
 pub fn build_payload(event_name: &str, details: &str) -> String {
     let text = if details.trim().is_empty() {
         format!("[gpo-fisher] {event_name}")

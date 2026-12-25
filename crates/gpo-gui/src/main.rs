@@ -155,7 +155,7 @@ fn bgra_to_color_image(buf: &FrameBuffer) -> egui::ColorImage {
     let h = buf.height as usize;
     let pixel_count = w.saturating_mul(h);
     let mut rgba = Vec::with_capacity(pixel_count.saturating_mul(4));
-    for chunk in buf.bgra.chunks_exact(4).take(pixel_count) {
+    for chunk in buf.bgra.as_chunks::<4>().0.iter().take(pixel_count) {
         rgba.push(chunk[2]); // R
         rgba.push(chunk[1]); // G
         rgba.push(chunk[0]); // B
@@ -206,7 +206,7 @@ fn spawn_worker(
             };
 
             let mut perm_warnings = check_platform_permissions();
-            perm_warnings.extend(bundle.warnings.drain(..));
+            perm_warnings.append(&mut bundle.warnings);
             let _ = ui_tx.send(UiUpdate::PermissionWarnings(perm_warnings));
 
             if let Some(token) = bundle.restore_token.take() {
@@ -218,7 +218,7 @@ fn spawn_worker(
             let backend_name = bundle.backend_name;
             let mut cfg = initial_cfg;
             let mut session = FishingSession::new(cfg.clone());
-            let mut guard = ReleaseGuard {
+            let guard = ReleaseGuard {
                 session: &mut session,
                 input: bundle.input.as_mut(),
             };
@@ -228,7 +228,7 @@ fn spawn_worker(
             let mut last_preview_sent = Instant::now() - Duration::from_secs(1);
             let mut last_status_sent = Instant::now() - Duration::from_secs(1);
             let mut last_tick = bundle.clock.now();
-            let mut loop_dt_ms = 0.0f32;
+            let mut loop_dt_ms;
             let mut should_exit = false;
 
             let _ = ui_tx.send(UiUpdate::Event(format!(
@@ -763,7 +763,7 @@ impl GpoApp {
             cols[1].group(|ui| {
                 ui.heading("Vista previa ROI en vivo");
                 let avail = ui.available_size();
-                let box_h = (avail.y - 36.0).max(260.0).min(460.0);
+                let box_h = (avail.y - 36.0).clamp(260.0, 460.0);
                 let (container, _) =
                     ui.allocate_exact_size(egui::vec2(avail.x.max(220.0), box_h), egui::Sense::hover());
                 let painter = ui.painter_at(container);
@@ -789,28 +789,28 @@ impl GpoApp {
                         let y = y_to_canvas(top as f32);
                         painter.line_segment(
                             [egui::pos2(img_rect.min.x, y), egui::pos2(img_rect.max.x, y)],
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 150, 150)),
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(150, 150, 150)),
                         );
                     }
                     if let Some(bot) = self.preview_track_bottom {
                         let y = y_to_canvas(bot as f32);
                         painter.line_segment(
                             [egui::pos2(img_rect.min.x, y), egui::pos2(img_rect.max.x, y)],
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 150, 150)),
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(150, 150, 150)),
                         );
                     }
                     if let Some(target_y) = self.preview_target_y {
                         let y = y_to_canvas(target_y);
                         painter.line_segment(
                             [egui::pos2(img_rect.min.x, y), egui::pos2(img_rect.max.x, y)],
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 255, 140)),
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 255, 140)),
                         );
                     }
                     if let Some(bar_y) = self.preview_bar_y {
                         let y = y_to_canvas(bar_y);
                         painter.line_segment(
                             [egui::pos2(img_rect.min.x, y), egui::pos2(img_rect.max.x, y)],
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 190, 60)),
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 190, 60)),
                         );
                     }
 

@@ -39,7 +39,7 @@ impl MockCapture {
     fn fill_neutral(buf: &mut FrameBuffer, w: u32, h: u32) {
         buf.resize_for(w, h);
         // Fondo gris medio-oscuro opaco (BGRA: 32, 32, 32, 255) para evitar disparar anti-macro negro.
-        for px in buf.bgra.chunks_exact_mut(4) {
+        for px in buf.bgra.as_chunks_mut::<4>().0 {
             px[0] = 32;
             px[1] = 32;
             px[2] = 32;

@@ -171,7 +171,7 @@ impl SnapshotPicker {
             painter.rect_stroke(
                 image_rect,
                 2.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 96)),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 78, 96)),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -256,7 +256,7 @@ impl SnapshotPicker {
         painter.rect_stroke(
             roi_canvas,
             0.0,
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(0, 210, 255)),
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0, 210, 255)),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -275,7 +275,7 @@ impl SnapshotPicker {
             painter.rect_stroke(
                 tmp,
                 0.0,
-                egui::Stroke::new(2.0, egui::Color32::YELLOW),
+                egui::Stroke::new(2.0_f32, egui::Color32::YELLOW),
                 egui::StrokeKind::Inside,
             );
         }
@@ -292,7 +292,7 @@ impl SnapshotPicker {
         for (label, norm, color) in pins {
             let pos = norm_to_canvas(norm, image_rect);
             painter.circle_filled(pos, 5.5, color);
-            painter.circle_stroke(pos, 5.5, egui::Stroke::new(1.5, egui::Color32::BLACK));
+            painter.circle_stroke(pos, 5.5, egui::Stroke::new(1.5_f32, egui::Color32::BLACK));
             painter.text(
                 egui::pos2(pos.x + 8.0, pos.y - 7.0),
                 egui::Align2::LEFT_CENTER,

@@ -135,13 +135,13 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
         Option<String>,
         &'static str,
     ) = match portal_res {
-        Ok((node_id, width, height, new_token)) => {
+        Ok((node_id, width, height, pw_fd, new_token)) => {
             warnings.push(
-                "Portal XDG ScreenCast autorizado. Para frames en tiempo real en PipeWire verifique tener `pipewire-devel` y `clang-devel` al compilar."
+                "Portal XDG ScreenCast autorizado; captura activa vía PipeWire en hilo dedicado."
                     .to_string(),
             );
             (
-                Box::new(WaylandPortalCapture::new(node_id, width, height)),
+                Box::new(WaylandPortalCapture::new(node_id, width, height, pw_fd)),
                 new_token,
                 "linux-wayland",
             )
@@ -172,7 +172,7 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     let (hotkeys, hk_warnings) = LinuxHotkeys::new_or_noop(cfg);
     warnings.extend(hk_warnings);
     warnings.push(
-        "En Wayland los atajos globales y el enfoque de ventana dependen del compositor; use los controles de la GUI si un atajo no responde."
+        "En Wayland la entrada sintética usa XWayland y los atajos globales/enfoque de ventana dependen del compositor; use los controles de la GUI si un atajo no responde."
             .to_string(),
     );
 
@@ -197,12 +197,12 @@ fn create_wayland_bundle(cfg: &Config) -> Result<PlatformBundle, PlatformError> 
     Ok(bundle)
 }
 
-/// Solicita autorización al portal XDG `ScreenCast` y devuelve `(node_id, w, h, restore_token)`.
+/// Solicita autorización al portal XDG `ScreenCast` y devuelve `(node_id, w, h, fd, restore_token)`.
 #[cfg(feature = "linux-wayland")]
 fn request_wayland_screencast(
     restore_token: Option<&str>,
-) -> Result<(u32, u32, u32, Option<String>), String> {
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+) -> Result<(u32, u32, u32, std::os::fd::OwnedFd, Option<String>), String> {
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
     use ashpd::desktop::PersistMode;
 
     futures_lite::future::block_on(async move {
@@ -210,26 +210,24 @@ fn request_wayland_screencast(
             .await
             .map_err(|e| format!("no se pudo conectar al portal ScreenCast: {e}"))?;
         let session = proxy
-            .create_session(Default::default())
+            .create_session()
             .await
             .map_err(|e| format!("no se pudo crear sesión ScreenCast: {e}"))?;
 
-        let mut opts = SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::Hidden)
-            .set_sources(SourceType::Monitor)
-            .set_multiple(false)
-            .set_persist_mode(PersistMode::Application);
-        if let Some(tok) = restore_token {
-            opts = opts.set_restore_token(tok);
-        }
-
         proxy
-            .select_sources(&session, opts)
+            .select_sources(
+                &session,
+                CursorMode::Hidden,
+                SourceType::Monitor.into(),
+                false,
+                restore_token,
+                PersistMode::Application,
+            )
             .await
             .map_err(|e| format!("falló select_sources: {e}"))?;
 
         let response = proxy
-            .start(&session, None, Default::default())
+            .start(&session, None)
             .await
             .map_err(|e| format!("falló start ScreenCast: {e}"))?
             .response()
@@ -240,63 +238,396 @@ fn request_wayland_screencast(
             .first()
             .ok_or_else(|| "el portal ScreenCast no devolvió ningún stream de video".to_string())?;
         let (w, h) = stream.size().unwrap_or((1920, 1080));
-        let node_id = stream.pipewire_node_id();
+        let node_id = stream.pipe_wire_node_id();
         let new_token = response.restore_token().map(ToOwned::to_owned);
+        let pw_fd = proxy
+            .open_pipe_wire_remote(&session)
+            .await
+            .map_err(|e| format!("falló open_pipe_wire_remote: {e}"))?;
 
-        Ok((node_id, w.max(1) as u32, h.max(1) as u32, new_token))
+        Ok((node_id, w.max(1) as u32, h.max(1) as u32, pw_fd, new_token))
     })
 }
 
-/// Captura Wayland basada en el `node_id` autorizado por el portal XDG `ScreenCast`.
+/// Captura Wayland en tiempo real sobre un stream PipeWire autorizado por el portal `ScreenCast`.
+///
+/// Mantiene un hilo dedicado ejecutando `MainLoopRc` que copia el último frame en formato
+/// BGRA dentro de un `Arc<Mutex<Option<FrameBuffer>>>` compartido, permitiendo recortar
+/// cualquier ROI en `capture_roi` sin volver a abrir diálogos del portal.
 #[cfg(feature = "linux-wayland")]
 struct WaylandPortalCapture {
-    node_id: u32,
     info: CaptureInfo,
+    latest_frame: std::sync::Arc<std::sync::Mutex<Option<FrameBuffer>>>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    quit_tx: Option<pipewire::channel::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(feature = "linux-wayland")]
 impl WaylandPortalCapture {
-    fn new(node_id: u32, screen_w: u32, screen_h: u32) -> Self {
+    fn new(
+        node_id: u32,
+        screen_w: u32,
+        screen_h: u32,
+        pw_fd: std::os::fd::OwnedFd,
+    ) -> Self {
+        let info = CaptureInfo {
+            screen_w: screen_w.max(1),
+            screen_h: screen_h.max(1),
+            scale_factor: 1.0,
+        };
+        let latest_frame = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let last_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
+
+        let frame_dst = std::sync::Arc::clone(&latest_frame);
+        let err_dst = std::sync::Arc::clone(&last_error);
+        let worker = std::thread::Builder::new()
+            .name("gpo-pipewire".to_string())
+            .spawn(move || {
+                if let Err(msg) = run_pipewire_loop(node_id, pw_fd, frame_dst, err_dst.clone(), quit_rx) {
+                    if let Ok(mut guard) = err_dst.lock() {
+                        *guard = Some(msg);
+                    }
+                }
+            })
+            .ok();
+
         Self {
-            node_id,
-            info: CaptureInfo {
-                screen_w: screen_w.max(1),
-                screen_h: screen_h.max(1),
-                scale_factor: 1.0,
-            },
+            info,
+            latest_frame,
+            last_error,
+            quit_tx: Some(quit_tx),
+            worker,
+        }
+    }
+
+    fn wait_for_frame(&self) -> Result<(), CaptureError> {
+        // Espera breve inicial mientras PipeWire negocia formato y entrega el primer buffer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Ok(guard) = self.latest_frame.lock() {
+                if guard.is_some() {
+                    return Ok(());
+                }
+            }
+            if let Ok(err) = self.last_error.lock() {
+                if let Some(msg) = err.as_ref() {
+                    return Err(CaptureError::Backend(msg.clone()));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(CaptureError::Timeout);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(feature = "linux-wayland")]
+impl Drop for WaylandPortalCapture {
+    fn drop(&mut self) {
+        if let Some(tx) = self.quit_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }
 
 #[cfg(feature = "linux-wayland")]
 impl CaptureBackend for WaylandPortalCapture {
-    fn capture_roi(&mut self, roi: Rect, _out: &mut FrameBuffer) -> Result<(), CaptureError> {
+    fn capture_roi(&mut self, roi: Rect, out: &mut FrameBuffer) -> Result<(), CaptureError> {
         if roi.w == 0 || roi.h == 0 {
             return Err(CaptureError::InvalidRoi("ROI vacía en Wayland".to_string()));
         }
-        // El stream PipeWire (`node_id`) ya está autorizado; conectar el loop de
-        // lectura DMA-BUF/MemPtr se activa en Fase 2 al compilar con `pipewire-devel`.
-        Err(CaptureError::Backend(format!(
-            "Stream PipeWire autorizado (node_id={}), lectura de buffer pendiente de integración con libpipewire en Fase 2.",
-            self.node_id
-        )))
+        self.wait_for_frame()?;
+        let guard = self
+            .latest_frame
+            .lock()
+            .map_err(|_| CaptureError::Backend("Mutex de frame PipeWire envenenado.".to_string()))?;
+        let Some(frame) = guard.as_ref() else {
+            return Err(CaptureError::Timeout);
+        };
+        frame.crop_into(roi, out);
+        Ok(())
     }
 
     fn capture_full(&mut self, out: &mut FrameBuffer) -> Result<(), CaptureError> {
-        self.capture_roi(
-            Rect {
-                x: 0,
-                y: 0,
-                w: self.info.screen_w,
-                h: self.info.screen_h,
-            },
-            out,
-        )
+        self.wait_for_frame()?;
+        let guard = self
+            .latest_frame
+            .lock()
+            .map_err(|_| CaptureError::Backend("Mutex de frame PipeWire envenenado.".to_string()))?;
+        let Some(frame) = guard.as_ref() else {
+            return Err(CaptureError::Timeout);
+        };
+        out.resize_for(frame.width, frame.height);
+        out.bgra.copy_from_slice(&frame.bgra);
+        Ok(())
     }
 
     fn info(&self) -> CaptureInfo {
+        if let Ok(guard) = self.latest_frame.lock() {
+            if let Some(frame) = guard.as_ref() {
+                return CaptureInfo {
+                    screen_w: frame.width.max(1),
+                    screen_h: frame.height.max(1),
+                    scale_factor: self.info.scale_factor,
+                };
+            }
+        }
         self.info
     }
+}
+
+#[cfg(feature = "linux-wayland")]
+struct PwStreamState {
+    format: pipewire::spa::param::video::VideoInfoRaw,
+    configured: bool,
+    latest_frame: std::sync::Arc<std::sync::Mutex<Option<FrameBuffer>>>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[cfg(feature = "linux-wayland")]
+fn run_pipewire_loop(
+    node_id: u32,
+    pw_fd: std::os::fd::OwnedFd,
+    latest_frame: std::sync::Arc<std::sync::Mutex<Option<FrameBuffer>>>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    quit_rx: pipewire::channel::Receiver<()>,
+) -> Result<(), String> {
+    use pipewire::context::ContextRc;
+    use pipewire::main_loop::MainLoopRc;
+    use pipewire::properties::properties;
+    use pipewire::spa;
+    use pipewire::spa::param::video::{VideoFormat, VideoInfoRaw};
+    use pipewire::spa::pod::serialize::PodSerializer;
+    use pipewire::spa::pod::Pod;
+    use pipewire::spa::utils::Direction as SpaDirection;
+    use pipewire::stream::{StreamBox, StreamFlags};
+    use std::io::Cursor;
+
+    pipewire::init();
+
+    let mainloop = MainLoopRc::new(None)
+        .map_err(|e| format!("no se pudo crear MainLoop PipeWire: {e}"))?;
+    let context = ContextRc::new(&mainloop, None)
+        .map_err(|e| format!("no se pudo crear Context PipeWire: {e}"))?;
+    let core = context
+        .connect_fd_rc(pw_fd, None)
+        .map_err(|e| format!("no se pudo conectar al FD de PipeWire: {e}"))?;
+
+    let _quit_listener = quit_rx.attach(mainloop.loop_(), {
+        let ml = mainloop.clone();
+        move |_| ml.quit()
+    });
+
+    let stream = StreamBox::new(
+        &core,
+        "gpo-fisher-screencast",
+        properties! {
+            *pipewire::keys::MEDIA_TYPE => "Video",
+            *pipewire::keys::MEDIA_CATEGORY => "Capture",
+            *pipewire::keys::MEDIA_ROLE => "Screen",
+        },
+    )
+    .map_err(|e| format!("no se pudo crear stream PipeWire: {e}"))?;
+
+    let state = PwStreamState {
+        format: VideoInfoRaw::default(),
+        configured: false,
+        latest_frame,
+        last_error: last_error.clone(),
+    };
+
+    let ml_err = mainloop.clone();
+    let _listener = stream
+        .add_local_listener_with_user_data(state)
+        .state_changed(move |_, st, _old, new| {
+            if let pipewire::stream::StreamState::Error(msg) = new {
+                if let Ok(mut guard) = st.last_error.lock() {
+                    *guard = Some(format!("Stream PipeWire en error: {msg}"));
+                }
+                ml_err.quit();
+            }
+        })
+        .param_changed(|_, st, id, param| {
+            if id != spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            let Some(param) = param else {
+                return;
+            };
+            let Ok((media_type, media_subtype)) =
+                spa::param::format_utils::parse_format(param)
+            else {
+                return;
+            };
+            if media_type != spa::param::format::MediaType::Video
+                || media_subtype != spa::param::format::MediaSubtype::Raw
+            {
+                return;
+            }
+            if st.format.parse(param).is_ok() {
+                st.configured = true;
+            }
+        })
+        .process(|stream, st| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            if !st.configured {
+                return;
+            }
+            let datas = buffer.datas_mut();
+            let Some(data) = datas.first_mut() else {
+                return;
+            };
+            let (size, offset, chunk_stride) = {
+                let chunk = data.chunk();
+                (
+                    chunk.size() as usize,
+                    chunk.offset() as usize,
+                    chunk.stride(),
+                )
+            };
+            let Some(raw) = data.data() else {
+                // Algunos compositores pueden entregar DMA-BUF puro si no se negocia MemPtr/MemFd.
+                return;
+            };
+            if size == 0 || offset.saturating_add(size) > raw.len() {
+                return;
+            }
+
+            let w = st.format.size().width;
+            let h = st.format.size().height;
+            if w == 0 || h == 0 {
+                return;
+            }
+            let row_bytes = (w as usize) * 4;
+            let stride = if chunk_stride > 0 {
+                chunk_stride as usize
+            } else {
+                row_bytes
+            };
+            let needed = stride.saturating_mul(h.saturating_sub(1) as usize).saturating_add(row_bytes);
+            if offset.saturating_add(needed) > raw.len() {
+                return;
+            }
+
+            let fmt = st.format.format();
+            let swap_rb = matches!(fmt, VideoFormat::RGBx | VideoFormat::RGBA);
+            let is_bgra = matches!(fmt, VideoFormat::BGRx | VideoFormat::BGRA);
+            if !is_bgra && !swap_rb {
+                return;
+            }
+
+            let src_slice = &raw[offset..];
+            if let Ok(mut guard) = st.latest_frame.lock() {
+                let frame = guard.get_or_insert_with(FrameBuffer::new_empty);
+                frame.resize_for(w, h);
+                for row in 0..h as usize {
+                    let s_start = row * stride;
+                    let d_start = row * row_bytes;
+                    let s_row = &src_slice[s_start..s_start + row_bytes];
+                    let d_row = &mut frame.bgra[d_start..d_start + row_bytes];
+                    if is_bgra {
+                        d_row.copy_from_slice(s_row);
+                    } else {
+                        for (dst_px, src_px) in
+                            d_row.as_chunks_mut::<4>().0.iter_mut().zip(s_row.as_chunks::<4>().0)
+                        {
+                            dst_px[0] = src_px[2]; // B
+                            dst_px[1] = src_px[1]; // G
+                            dst_px[2] = src_px[0]; // R
+                            dst_px[3] = 255;       // A
+                        }
+                    }
+                }
+            }
+        })
+        .register()
+        .map_err(|e| format!("no se pudo registrar listener PipeWire: {e}"))?;
+
+    // Negociar formatos lineales de 32 bits compatibles con `FrameBuffer` BGRA.
+    let obj = spa::pod::object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaType,
+            Id,
+            spa::param::format::MediaType::Video
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaSubtype,
+            Id,
+            spa::param::format::MediaSubtype::Raw
+        ),
+        spa::pod::Property {
+            key: spa::param::format::FormatProperties::VideoFormat.as_raw(),
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Id(
+                spa::utils::Choice::<spa::utils::Id>(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Enum {
+                        default: spa::utils::Id(VideoFormat::BGRx.as_raw()),
+                        alternatives: vec![
+                            spa::utils::Id(VideoFormat::BGRx.as_raw()),
+                            spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                            spa::utils::Id(VideoFormat::RGBx.as_raw()),
+                            spa::utils::Id(VideoFormat::RGBA.as_raw()),
+                        ],
+                    },
+                ),
+            )),
+        },
+        spa::pod::Property {
+            key: spa::param::format::FormatProperties::VideoSize.as_raw(),
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Rectangle(
+                spa::utils::Choice::<spa::utils::Rectangle>(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: spa::utils::Rectangle {
+                            width: 1920,
+                            height: 1080,
+                        },
+                        min: spa::utils::Rectangle {
+                            width: 1,
+                            height: 1,
+                        },
+                        max: spa::utils::Rectangle {
+                            width: 8192,
+                            height: 8192,
+                        },
+                    },
+                ),
+            )),
+        },
+    );
+
+    let values: Vec<u8> = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+        .map_err(|e| format!("no se pudo serializar formato SPA PipeWire: {e}"))?
+        .0
+        .into_inner();
+    let Some(pod) = Pod::from_bytes(&values) else {
+        return Err("no se pudo construir Pod SPA PipeWire.".to_string());
+    };
+    let mut params = [pod];
+
+    stream
+        .connect(
+            SpaDirection::Input,
+            Some(node_id),
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| format!("no se pudo conectar stream PipeWire (node_id={node_id}): {e}"))?;
+
+    mainloop.run();
+    Ok(())
 }
 
 /// Captura de pantalla en X11 mediante `x11rb` (`GetImage` en formato `Z_PIXMAP`).
@@ -390,8 +721,10 @@ struct X11Input {
 
 impl X11Input {
     fn new() -> Result<Self, PlatformError> {
-        let mut settings = Settings::default();
-        settings.linux_delay = 0;
+        let settings = Settings {
+            linux_delay: 0,
+            ..Settings::default()
+        };
         let enigo = Enigo::new(&settings)
             .map_err(|e| PlatformError(format!("No se pudo inicializar enigo/X11: {e}")))?;
         Ok(Self { enigo })
